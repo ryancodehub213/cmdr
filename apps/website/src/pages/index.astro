@@ -1,0 +1,42 @@
+---
+import Layout from '../layouts/Layout.astro'
+import Header from '../components/Header.astro'
+import Hero from '../components/Hero.astro'
+import Story from '../components/Story.astro'
+import Features from '../components/Features.astro'
+import Testimonials from '../components/Testimonials.astro'
+import Download from '../components/Download.astro'
+import Footer from '../components/Footer.astro'
+import { version } from '../lib/release'
+
+const softwareApplicationSchema = {
+    '@context': 'https://schema.org',
+    '@type': 'SoftwareApplication',
+    name: 'Cmdr',
+    applicationCategory: 'UtilitiesApplication',
+    operatingSystem: 'macOS',
+    offers: {
+        '@type': 'Offer',
+        price: '0',
+        priceCurrency: 'USD',
+    },
+    softwareVersion: version,
+    url: 'https://getcmdr.com',
+}
+
+const currentYear = new Date().getFullYear()
+const tagline = `Finally, a file manager from ${currentYear}!`
+---
+
+<Layout title={`Cmdr - ${tagline}`}>
+    <Header />
+    <main>
+        <script type="application/ld+json" set:html={JSON.stringify(softwareApplicationSchema)} />
+        <Hero />
+        <Story />
+        <Features />
+        <Testimonials />
+        <Download />
+    </main>
+    <Footer />
+</Layout>

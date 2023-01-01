@@ -1,0 +1,25 @@
+{
+  "name": "cmdr",
+  "private": true,
+  "scripts": {
+    "preinstall": "npx only-allow pnpm",
+    "dev": "pnpm --filter @cmdr/desktop tauri dev",
+    "dev:ai-debug": "RUST_LOG=cmdr_lib::ai=debug,${RUST_LOG:-info} pnpm --filter @cmdr/desktop tauri dev",
+    "build": "pnpm --filter @cmdr/desktop tauri build",
+    "dev:website": "pnpm --filter @cmdr/website dev",
+    "blog:editor": "pnpm --filter @cmdr/website dev",
+    "build:website": "pnpm --filter @cmdr/website build",
+    "dev:dashboard": "pnpm --filter @cmdr/analytics-dashboard dev",
+    "build:dashboard": "pnpm --filter @cmdr/analytics-dashboard build",
+    "dev:api-server": "pnpm --filter @cmdr/api-server dev",
+    "deploy:api-server": "pnpm --filter @cmdr/api-server deploy",
+    "check": "./scripts/check.sh"
+  },
+  "devDependencies": {
+    "oxfmt": "^0.46.0"
+  },
+  "packageManager": "pnpm@11.1.2",
+  "engines": {
+    "pnpm": ">=11"
+  }
+}

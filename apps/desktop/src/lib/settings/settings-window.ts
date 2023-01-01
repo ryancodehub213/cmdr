@@ -1,0 +1,195 @@
+/**
+ * Settings window management.
+ * Creates and manages the settings window as a separate Tauri window.
+ *
+ * **Sizing model.** Width has two parts:
+ *
+ *   window_width = chrome (fixed) + content_area (scales with text size)
+ *
+ * The chrome covers the fixed-width sidebar (220 px) plus the content
+ * wrapper's horizontal padding (16 px each side = 32 px). Whatever the text
+ * scale, those values stay constant: only the readable content area scales,
+ * so a row reads with the same proportions at every size. Height scales
+ * fully (no fixed-height chrome inside).
+ *
+ * The settings page (`routes/settings/+page.svelte`) updates `setMinSize` /
+ * `setMaxSize` live when the user moves the slider so the constraints track
+ * the new scale. See that file for the live-update logic.
+ */
+
+import { WebviewWindow } from '@tauri-apps/api/webviewWindow'
+import { LogicalPosition } from '@tauri-apps/api/dpi'
+import { emitTo } from '@tauri-apps/api/event'
+import { Effect, EffectState } from '@tauri-apps/api/window'
+import { getAppLogger } from '$lib/logging/logger'
+import { getEffectiveScale } from '$lib/text-size.svelte'
+import { decorateChildWindowTitle, getAppMode } from '$lib/app-mode'
+import { readMainRect, readMonitors, readSavedRect, resolveChildPosition } from '$lib/window-positioning'
+
+const log = getAppLogger('settings')
+
+/**
+ * Fixed-width chrome that does NOT scale with text size:
+ *   - Sidebar: 220 px (`.settings-sidebar { width: 220px }`)
+ *   - Content wrapper padding: `var(--spacing-lg)` × 2 = 32 px
+ *
+ * Keep in sync with `routes/settings/+page.svelte`'s `.settings-sidebar` and
+ * `.settings-content-wrapper` rules.
+ */
+export const SETTINGS_CHROME_WIDTH = 252
+
+/** Content-area width at scale = 1. Window total = chrome + content × scale. */
+export const SETTINGS_CONTENT_BASE_MIN_WIDTH = 348
+export const SETTINGS_CONTENT_BASE_MAX_WIDTH = 600
+
+/** Height scales fully, with no fixed-height chrome inside the settings layout. */
+export const SETTINGS_BASE_HEIGHT = 600
+export const SETTINGS_BASE_MIN_HEIGHT = 400
+
+export const settingsMinWidth = (scale: number): number =>
+  SETTINGS_CHROME_WIDTH + SETTINGS_CONTENT_BASE_MIN_WIDTH * scale
+export const settingsMaxWidth = (scale: number): number =>
+  SETTINGS_CHROME_WIDTH + SETTINGS_CONTENT_BASE_MAX_WIDTH * scale
+
+/**
+ * Opens the settings window, or focuses it if already open. When `section` is provided,
+ * the settings window listens for the `navigate-to-section` event and scrolls/highlights
+ * the matching section path (e.g., `['File systems', 'SMB/Network shares']`).
+ *
+ * When `anchor` is provided alongside `section`, the settings page also scrolls the
+ * element with that DOM id into view after the section has rendered. Use for sub-group
+ * deep-links (the "Stop showing these" toast → `'settings-downloads-notifications'`).
+ */
+export async function openSettingsWindow(section?: string[], anchor?: string): Promise<void> {
+  // E2E suites re-open Settings many times; stealing OS focus each time
+  // makes the host machine unusable while tests run. The plugin reaches the
+  // webview over a Unix socket, so it doesn't need OS focus to drive the DOM.
+  const isE2e = getAppMode() === 'e2e'
+
+  const existing = await WebviewWindow.getByLabel('settings')
+  if (existing) {
+    // Emit to the settings window so it can self-focus. Cross-window setFocus()
+    // doesn't reliably bring a window to front on macOS.
+    if (!isE2e) {
+      await emitTo('settings', 'focus-self')
+    }
+    if (section) {
+      await emitTo('settings', 'navigate-to-section', { section, anchor })
+    }
+    return
+  }
+
+  log.debug('Creating new settings window')
+
+  // JSON-encode the section path because section names can contain `/` (e.g.
+  // "SMB/Network shares"). Plain `join('/')` would split incorrectly on the receiving end.
+  const scale = getEffectiveScale()
+  const width = settingsMaxWidth(scale)
+  const height = SETTINGS_BASE_HEIGHT * scale
+
+  // Pick a position: saved-and-on-screen, else clamped, else centered on main.
+  // Falls back to Tauri's `center: true` only when main isn't open (rare).
+  const [main, monitors, saved] = await Promise.all([readMainRect(), readMonitors(), readSavedRect('settings')])
+  const rect = main ? resolveChildPosition({ size: { width, height }, main, monitors, saved }) : null
+
+  // Build the URL: section as JSON (names can contain `/`), anchor as a plain query param.
+  const settingsUrl = section
+    ? `/settings?section=${encodeURIComponent(JSON.stringify(section))}${
+        anchor ? `&anchor=${encodeURIComponent(anchor)}` : ''
+      }`
+    : '/settings'
+
+  const win = new WebviewWindow('settings', {
+    url: settingsUrl,
+    title: decorateChildWindowTitle('Settings'),
+    // Open at max width so the content-area starts at its scaled cap; user can
+    // shrink down to `settingsMinWidth(scale)`.
+    width,
+    height,
+    minWidth: settingsMinWidth(scale),
+    minHeight: SETTINGS_BASE_MIN_HEIGHT * scale,
+    maxWidth: settingsMaxWidth(scale),
+    ...(rect ? { x: rect.x, y: rect.y } : { center: true }),
+    resizable: true,
+    decorations: true,
+    focus: !isE2e,
+    // Translucent glass backdrop. The settings window is the only window
+    // that opts into the macOS `NSVisualEffectView` material; the main
+    // window is plain opaque. Requires `tauri/macos-private-api` (enabled
+    // in `Cargo.toml`).
+    transparent: true,
+    backgroundColor: [0, 0, 0, 0],
+    // Overlay title bar so the traffic lights can sit inside the sidebar
+    // (see `routes/settings/+page.svelte` for the matching layout). The
+    // `hiddenTitle` keeps the OS from painting the window title text.
+    titleBarStyle: 'overlay',
+    hiddenTitle: true,
+    trafficLightPosition: new LogicalPosition(20, 29),
+  })
+
+  // Apply the `NSVisualEffectView` Sidebar material **after** creation. The
+  // `windowEffects` field on the JS `WebviewWindow` options was silently
+  // dropping on the way to the Rust runtime in this Tauri version, leaving
+  // the settings window with no vibrancy behind the translucent webview.
+  // `setEffects` is the explicit IPC path and reliably installs the
+  // material; the `core:window:allow-set-effects` permission is granted in
+  // `capabilities/settings.json`. Radius matches `--radius-xxl` in
+  // `app.css` so the NSWindow corner curve and the webview's CSS clip line
+  // up exactly.
+  void win.once('tauri://created', () => {
+    void win
+      .setEffects({
+        effects: [Effect.Sidebar],
+        state: EffectState.FollowsWindowActiveState,
+        radius: 29,
+      })
+      .catch((error: unknown) => {
+        log.warn('Failed to apply window effects: {error}', { error: String(error) })
+      })
+  })
+}
+
+/**
+ * The DOM-id convention for a command's row in the Keyboard shortcuts section.
+ *
+ * Shared knowledge between `openShortcutCustomization` (which deep-links to it) and
+ * the section that renders the rows (the Keyboard shortcuts section puts this id on
+ * each `.command-row`). Keep it as one function so the two ends can't drift.
+ */
+export function shortcutAnchorId(commandId: string): string {
+  return `shortcut-${commandId}`
+}
+
+/**
+ * The other half of `shortcutAnchorId`: given an anchor id, return the command id
+ * it targets, or `null` when the anchor isn't a shortcut-row anchor.
+ *
+ * The settings page uses this to decide whether a deep-link anchor needs the
+ * Keyboard-shortcuts arrival behavior (clear filters, scroll the nested list,
+ * flash the row) versus the plain `contentElement.scrollTo` path the older
+ * sub-group anchors (`settings-downloads-notifications`) take.
+ *
+ * Defined next to `shortcutAnchorId` so the two can't drift apart.
+ */
+export function commandIdFromShortcutAnchor(anchorId: string): string | null {
+  const prefix = 'shortcut-'
+  return anchorId.startsWith(prefix) ? anchorId.slice(prefix.length) : null
+}
+
+/**
+ * Open Settings > Keyboard shortcuts scrolled to a specific command's row.
+ *
+ * Used by clickable `ShortcutChip`s. The chip imports this lazily (dynamic `import()`)
+ * so a literal-mode chip in the capability-restricted viewer window stays importable
+ * with zero Tauri surface at module-eval time. Don't add a static import of this from
+ * the chip.
+ *
+ * Deep-links to the section + anchor; the settings-side arrival behavior (row ids,
+ * scroll-into-nested-list, filter-clearing, flash) takes it from there.
+ *
+ * @public consumed via a dynamic `import()` from `ShortcutChip.svelte`; knip's Svelte
+ * parser doesn't trace dynamic imports, so it'd flag this as unused otherwise.
+ */
+export function openShortcutCustomization(commandId: string): Promise<void> {
+  return openSettingsWindow(['Keyboard shortcuts'], shortcutAnchorId(commandId))
+}

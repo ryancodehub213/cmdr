@@ -1,0 +1,110 @@
+#!/bin/bash
+set -euo pipefail
+
+VERSION="${1:-}"
+
+if [[ -z "$VERSION" ]]; then
+  echo "Usage: ./scripts/release.sh <version>"
+  echo "Example: ./scripts/release.sh 0.2.1"
+  exit 1
+fi
+
+# Validate version format
+if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+  echo "Error: Version must be in format X.Y.Z (e.g., 0.2.1)"
+  exit 1
+fi
+
+# Check for uncommitted changes (CHANGELOG.md and roadmap are allowed, they get included in the release commit)
+EXCLUDE=(':!CHANGELOG.md' ':!apps/website/src/pages/roadmap.astro')
+if ! git diff --quiet -- "${EXCLUDE[@]}" || ! git diff --staged --quiet -- "${EXCLUDE[@]}"; then
+  echo "Error: Working tree has uncommitted changes (other than CHANGELOG.md and roadmap.astro). Commit or stash them first."
+  exit 1
+fi
+
+# Detach stale Cmdr* DMG mounts. The self-hosted runner builds on this same Mac;
+# a leftover /Volumes/Cmdr (typically from inspecting an old DMG in Finder) makes
+# `bundle_dmg.sh` fail fast on the runner because the volume name is already
+# taken. The release workflow has the same guard before the tauri-action step,
+# but failing here means we don't tag a release that can't ship.
+while IFS= read -r vol; do
+  if [[ -n "$vol" ]]; then
+    echo "Detaching stale mount: $vol"
+    hdiutil detach "$vol" -force >/dev/null 2>&1 || true
+  fi
+done < <(mount | awk -F' on ' '/\/Volumes\/Cmdr/ { sub(/ \(.*$/, "", $2); print $2 }')
+
+# Stage allowed files before rebase so they don't block it
+git add CHANGELOG.md apps/website/src/pages/roadmap.astro 2>/dev/null || true
+
+# Pull latest main to avoid push rejection after tagging
+# --autostash: temporarily stashes staged changelog/roadmap changes so rebase can proceed
+git pull --rebase --autostash origin main
+
+# Check CHANGELOG.md has an [Unreleased] section with content
+if ! grep -q '## \[Unreleased\]' CHANGELOG.md; then
+  echo "Error: CHANGELOG.md has no [Unreleased] section."
+  echo "Add a '## [Unreleased]' heading with release notes before the first versioned section."
+  exit 1
+fi
+UNRELEASED_CONTENT=$(sed -n '/## \[Unreleased\]/,/## \[/p' CHANGELOG.md | sed '1d;$d' | grep -v '^$' || true)
+if [[ -z "$UNRELEASED_CONTENT" ]]; then
+  echo "Error: The [Unreleased] section in CHANGELOG.md is empty."
+  echo "Add release notes under it before releasing!"
+  exit 1
+fi
+
+echo "Releasing version $VERSION..."
+
+# Update version in package.json
+cd apps/desktop
+npm pkg set version="$VERSION"
+cd ../..
+
+# Update version in tauri.conf.json
+cd apps/desktop/src-tauri
+jq ".version = \"$VERSION\"" tauri.conf.json > tauri.conf.json.tmp
+mv tauri.conf.json.tmp tauri.conf.json
+cd ../../..
+
+# Update version in Cargo.toml and sync Cargo.lock
+sed -i '' "s/^version = \".*\"/version = \"$VERSION\"/" apps/desktop/src-tauri/Cargo.toml
+(cd apps/desktop/src-tauri && cargo update --workspace --quiet)
+
+# Update CHANGELOG.md: replace [Unreleased] with the versioned heading
+TODAY=$(date +%Y-%m-%d)
+sed -i '' "s/## \[Unreleased\]/## [$VERSION] - $TODAY/" CHANGELOG.md
+
+# Run oxfmt across the repo so CHANGELOG / package.json / tauri.conf.json drift from
+# manual edits + the sed/`npm pkg set` mutations above doesn't fail CI on the release commit.
+# This also reformats any unrelated files that drifted (for example, a `.claude/commands/*.md`
+# touched in the same uncommitted batch the user is releasing).
+pnpm check --check oxfmt
+
+# Stage the files the script itself just bumped.
+git add \
+  CHANGELOG.md \
+  apps/website/src/pages/roadmap.astro \
+  apps/desktop/package.json \
+  apps/desktop/src-tauri/tauri.conf.json \
+  apps/desktop/src-tauri/Cargo.toml \
+  Cargo.lock
+
+# Pick up anything oxfmt reformatted on top of those. `git add -u` only touches tracked
+# files that are already modified, and the pre-flight at the top of this script guaranteed
+# the working tree was clean before we started, so the only modifications that exist now
+# are the version bumps above plus oxfmt's auto-fixes. This keeps the release commit in
+# sync with what oxfmt --ci will see in CI on the freshly-pushed tag.
+git add -u
+
+# Belt-and-braces: confirm the staged tree passes oxfmt in CI mode (no auto-fix). If this
+# fails, the release commit would land with formatting drift that CI rejects, so abort
+# instead of pushing.
+pnpm check --check oxfmt --ci
+
+git commit -m "chore(release): v$VERSION"
+git tag "v$VERSION"
+
+echo ""
+echo "Release v$VERSION prepared locally."
+echo "To publish, run: git push origin main --tags"

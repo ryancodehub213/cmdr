@@ -1,0 +1,85 @@
+# Writing blog posts
+
+Blog posts live in `apps/website/src/content/blog/`. Each post is a folder with an `index.md` file and any colocated
+images.
+
+## Creating a new post
+
+For low-friction drafting, run the website dev server and use the dev-only editor:
+
+```bash
+pnpm blog:editor
+# Open http://localhost:4829/dev/blog
+```
+
+The editor autosaves drafts to `apps/website/.blog-drafts/` and only writes to the published blog collection when you
+click **Publish**. The draft directory is gitignored. Use **Add image**, paste, or drag/drop in the Markdown editor to
+add images; the editor stores draft images separately, inserts relative Markdown paths, and copies referenced images
+next to the post when publishing.
+
+For manual authoring:
+
+1. Create a folder: `src/content/blog/{slug}/index.md`
+2. Add frontmatter:
+
+```yaml
+---
+title: Your title here
+date: 2026-02-18
+description: A one- or two-sentence summary for SEO and social sharing.
+---
+```
+
+3. Write the post body in Markdown. All standard Markdown features work: headings, lists, code blocks, blockquotes,
+   images, and links.
+
+## Description vs. excerpt
+
+- **`description`** (frontmatter): a concise 1–2 sentence summary. Used for meta tags (`og:description`,
+  `<meta name="description">`), the subtitle on the post page header, and the OG image.
+- **Excerpt** (`<!-- more -->` marker): controls what readers see on the blog index. Can be multiple paragraphs with
+  full markdown formatting.
+
+## Excerpts
+
+Place `<!-- more -->` in your post to control what appears on the blog index. Content above the marker is shown as the
+excerpt, followed by a "Read more" link. Content below the marker only appears on the individual post page.
+
+```markdown
+Here's the intro paragraph that shows on the blog index.
+
+<!-- more -->
+
+This part only shows on the full post page.
+```
+
+If you omit the marker, the full post is shown on the index.
+
+## Images
+
+- Colocate images next to `index.md` in the post folder. The dev editor does this automatically when publishing.
+- Store source images at ~1500px wide (for 2x retina at the 720px content width)
+- Reference them with relative paths: `![Alt text](./my-image.webp)`
+- Images are click-to-open-fullsize automatically
+- CSS handles responsive sizing (`max-width: 100%`)
+
+## Previewing locally
+
+```bash
+pnpm dev:website
+# Open http://localhost:4829/blog
+```
+
+## What happens automatically
+
+- **OG images**: generated at build time at `/og/{slug}.png` using the post title, description, and date
+- **RSS feed**: updated at `/rss.xml` with all posts sorted by date
+- **External links**: get `target="_blank"` and `rel="noopener noreferrer"` via `rehype-external-links`
+- **Syntax highlighting**: code blocks use the `github-dark` Shiki theme
+
+## Style reminders
+
+- Use sentence case for headings
+- Use en dashes (--) for ranges. Avoid em dashes.
+- Use the Oxford comma
+- Follow the full [style guide](/docs/style-guide.md)

@@ -1,0 +1,141 @@
+# MCP servers
+
+Two MCP servers are available when the app is running via `pnpm dev`.
+
+## Servers
+
+- **cmdr** (Cmdr MCP HTTP server): High-level app control: navigation, file operations, search, dialogs, state
+  inspection. This is the primary way to test and interact with the running app. Architecture docs:
+  `src-tauri/src/mcp/CLAUDE.md`.
+- **tauri** (`tauri-plugin-mcp-bridge` WebSocket bridge): Low-level Tauri access: screenshots, DOM inspection, JS
+  execution, IPC calls. Use for visual verification and UI automation.
+
+Both bind `127.0.0.1` only (the bridge had to be forced; the plugin default is `0.0.0.0`, which would expose the
+WebSocket to the LAN).
+
+## Port discovery
+
+Both servers use ephemeral ports by default so concurrent dev / E2E instances can coexist without collisions. The actual
+port is written to the per-instance data dir as a plain text file (ASCII port + `\n`, written via tempfile+rename so a
+zero-byte read can't happen):
+
+| Server           | Port file (under `<data_dir>`) | Writer                                     |
+| ---------------- | ------------------------------ | ------------------------------------------ |
+| Cmdr MCP HTTP    | `mcp.port`                     | Rust (after `bind`)                        |
+| Tauri MCP bridge | `tauri-mcp.port`               | `tauri-wrapper.js` (before Tauri launches) |
+
+Resolve `<data_dir>` for the instance you care about:
+
+- Prod: `~/Library/Application Support/com.veszelovszki.cmdr/`
+- `pnpm dev`: `~/Library/Application Support/com.veszelovszki.cmdr-dev/`
+- `pnpm dev --worktree foo`: `~/Library/Application Support/com.veszelovszki.cmdr-dev-foo/`
+- Anything else: whatever the wrapper exported as `CMDR_DATA_DIR` (E2E shards land under
+  `/tmp/cmdr-e2e-data-<instance>/`).
+
+**Read precedence for external clients** (CLI, agent helpers, E2E fixtures):
+
+1. `CMDR_MCP_PORT` env var (manual pin).
+2. `<data_dir>/mcp.port` (Cmdr MCP server) or `<data_dir>/tauri-mcp.port` (bridge).
+3. Fail loud with a typed error. Don't fall back to a legacy hardcoded port; that hides bugs.
+
+The FE keeps using the `get_mcp_port` IPC inside the running webview (it reads the same in-process atomic). The port
+file is for **out-of-process** readers only.
+
+Pinning a fixed port stays supported: set `CMDR_MCP_PORT` (or set the `developer.mcpPort` setting in the UI). The server
+still writes the file in that case so external readers don't have to special-case pinned vs ephemeral.
+
+## How to use
+
+**Prefer the Cmdr MCP over the Tauri MCP.** The Cmdr MCP has purpose-built tools for app interaction (navigation,
+search, file ops, state inspection). The Tauri MCP is generic low-level access. For example, read `cmdr://state` to
+understand what the app is showing instead of taking a Tauri screenshot. Only fall back to the Tauri MCP for things the
+Cmdr MCP can't do (window management, DOM inspection, arbitrary JS execution).
+
+**Prefer the wired-up MCP tools** (e.g. `mcp__cmdr__search`, `mcp__cmdr__nav_to_path`). These are available when Claude
+Code's MCP integration is connected. Always call `tools/list` first if you're unsure about parameter names.
+
+**Spawned agents often start without the MCP connected.** A freshly spawned Claude Code session (a subagent, or a
+session a lead spins up) frequently doesn't auto-connect the wired-up `mcp__cmdr__*` / `mcp__tauri__*` tools even though
+they're configured, and there may be no way to trigger a refresh from inside that session. So when orchestrating agents,
+assume they'll drive the app through the CLI fallback `./scripts/mcp-call.sh` rather than the wired-up tools. It
+connects independently and works regardless of the session's MCP state.
+
+**Fallback: `./scripts/mcp-call.sh`**: a curl wrapper for Cmdr's MCP server:
+
+```bash
+# Search for files
+./scripts/mcp-call.sh search '{"pattern":"*.pdf","limit":5}'
+./scripts/mcp-call.sh ai_search '{"query":"recent invoices"}'
+
+# Navigate and inspect
+./scripts/mcp-call.sh nav_to_path '{"pane":"left","path":"/Users"}'
+./scripts/mcp-call.sh --read-resource 'cmdr://state'
+
+# Discover available tools and their parameter schemas
+./scripts/mcp-call.sh --list-tools
+```
+
+## Action-tool ack contract
+
+Action tools (`copy`, `move`, `delete`, `mkdir`, `mkfile`, `select`, `toggle_hidden`, `set_view_mode`, `sort`, `tab`,
+`nav_to_parent`, `nav_back`, `nav_forward`, and `dialog` open/close/focus/confirm) now wait for the frontend to
+acknowledge the dispatched action before returning `OK`. Default budget is 1500 ms; the navigation family
+(`nav_to_parent`, `nav_back`, `nav_forward`) gets 5 s because remote backends (SMB, MTP) routinely need a few seconds
+for their directory listing even on success. `open_under_cursor` uses a true round-trip (`mcp-response` from the FE
+after the action resolves, 5 s timeout) because Enter on a non-directory file delegates to the OS default app, which
+produces neither a state push nor a viewer window — the FE is the only source of truth for "this finished." If the FE is
+stalled, the tool returns a typed error naming the missing signal — no more false-positive `OK`s.
+
+`refresh` is the one tool that stays fire-and-forget for now: the FE skips state pushes when the re-listing is
+byte-identical to the cached state, so there's no reliable ack signal. Search the Rust codebase for `TODO(mcp-ack):` to
+follow this.
+
+What this means for automation:
+
+- `OK` is now a meaningful contract: the FE accepted the action. The downstream operation may still be running (a copy
+  of 10 GB returns `OK` when the FE accepts the dialog, not when bytes finish).
+- For long-running operations, poll completion via the `await` tool just like before.
+- Timeouts surface as JSON-RPC errors with a clear message ("Action not acknowledged by backend within 1500 ms (waiting
+  for: …)"). Treat them as real failures — don't retry blindly; check `cmdr://state` to triage.
+- `dialog close file-viewer` on a path that isn't open returns an `invalid_params` error fast ("No file viewer windows
+  are open"); closing one of multiple viewers acks as soon as the count drops by one, not when all viewers vanish.
+- Very slow remote shares can still exceed even the 5 s nav budget. If a nav tool times out but the navigation actually
+  succeeds in the background, follow up with `await` (`path` / `path_contains`) to confirm the destination landed.
+
+Architecture details: `apps/desktop/src-tauri/src/mcp/CLAUDE.md` § "Action-tool ack contract".
+
+## Connection resilience
+
+The MCP server goes down during hot reloads (up to 15s for Rust changes, up to 3s for frontend changes). Multiple agents
+working simultaneously can trigger frequent reloads. Follow this escalation:
+
+1. **Try the wired-up MCP tools** (`mcp__cmdr__*`). If they work, use them.
+2. **If disconnected, try `./scripts/mcp-call.sh`**: it connects independently and may work when the MCP integration is
+   temporarily down.
+3. **If both fail, wait ~15 seconds and retry**: the app is probably mid-reload from a Rust change.
+4. **If still failing, ask the user** to stop other agents that may be triggering hot reloads, and report back when it's
+   clear.
+
+Do NOT retry in a tight loop. One retry after 15 seconds is enough before escalating.
+
+## Tauri MCP pitfalls
+
+### Window management: use `manage_window`, not JS APIs
+
+The Tauri webview's `window.__TAURI__` JS APIs (e.g. `getCurrentWindow().setSize()`) are gated by per-window capability
+permissions in `src-tauri/capabilities/`. Calling them via `webview_execute_js` will fail with "not allowed" errors
+unless the specific permission is granted.
+
+Instead, use the Tauri MCP's dedicated `manage_window` tool:
+
+```
+manage_window action: "resize", width: 1142, height: 705, logical: true
+manage_window action: "info"
+manage_window action: "list"
+```
+
+These operate through the MCP bridge and bypass capability restrictions.
+
+**General rule**: before reaching for `webview_execute_js` with `window.__TAURI__` APIs, check if there's a dedicated
+Tauri MCP tool for the job. `webview_execute_js` is best for DOM manipulation and reading app state, not for Tauri
+platform APIs.

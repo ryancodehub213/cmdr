@@ -1,0 +1,456 @@
+---
+import Layout from '../layouts/Layout.astro'
+import Header from '../components/Header.astro'
+import Footer from '../components/Footer.astro'
+import CheckIcon from '../components/CheckIcon.astro'
+import NewsletterInlineWrapper from '../components/NewsletterInlineWrapper.astro'
+---
+
+<Layout title="Roadmap - Cmdr" description="What we've shipped and what's coming next in Cmdr.">
+    <Header />
+    <main class="mx-auto max-w-4xl px-6 pt-32 pb-24">
+        <header class="mb-10">
+            <h1 class="mb-4 text-3xl font-bold tracking-tight text-[var(--color-text-primary)] md:text-4xl">Roadmap</h1>
+            <p class="text-[var(--color-text-secondary)]">What's shipped, what's next.</p>
+        </header>
+
+        <div class="roadmap-content">
+            <!-- 2025 -->
+            <section class="year-section">
+                <h2>2025</h2>
+                <ul class="milestone-list">
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Dec 25)</span>
+                        <span class="title">Start project 🎄</span>
+                        <span class="description">Create Rust + Tauri + Svelte boilerplate</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Dec 27)</span>
+                        <span class="title">Build the core</span>
+                        <span class="description">Two-pane view, Full/Brief mode, virtual scrolling, icons</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Dec 29)</span>
+                        <span class="title">Make it crazy fast</span>
+                        <span class="description">350ms to first file for a 50k file folder!</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Dec 30)</span>
+                        <span class="title">Add file watching</span>
+                        <span class="description">Live updates, always</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Dec 31)</span>
+                        <span class="title">Show Dropbox overlays</span>
+                        <span class="description">See synced/syncing/offline-only/online-only statuses</span>
+                    </li>
+                </ul>
+            </section>
+
+            <!-- 2026 -->
+            <section class="year-section">
+                <h2>2026</h2>
+                <ul class="milestone-list">
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 1)</span>
+                        <span class="title">Add volumes and drag &amp; drop</span>
+                        <span class="description">Volume switching, drag <em>from</em> app</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 5)</span>
+                        <span class="title">Add network drive support! ✨</span>
+                        <span class="description">SMB host discovery via Bonjour, share mounting, authentication</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 7)</span>
+                        <span class="title">Add command palette</span>
+                        <span class="description">⌘P to find your actions fast</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 9)</span>
+                        <span class="title">Licensing</span>
+                        <span class="description">Business planning, set up Paddle. It's free for individuals!</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 10)</span>
+                        <span class="title">Ship initial release 🚢</span>
+                        <span class="description">And created getcmdr.com</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 13)</span>
+                        <span class="title">Add MCP server 🤖</span>
+                        <span class="description">AI agents can now use the app</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 14)</span>
+                        <span class="title">Add automatic updates ⬆️</span>
+                        <span class="description">Auto-updater, also custom title bar and website redesign</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 16)</span>
+                        <span class="title">Add file selection</span>
+                        <span class="description">Space to toggle, Insert to toggle and advance, Shift+arrows for range, Cmd+A for all</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 17)</span>
+                        <span class="title">Make SMB access delightful</span>
+                        <span class="description">Show progress: "Opening...", "Loaded N files...", be transparent</span
+                        >
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 20)</span>
+                        <span class="title">Add copy! (F5) 📂</span>
+                        <span class="description">Pre-flight check for precise stats, progress, even rollback!</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 20)</span>
+                        <span class="title">Add multifile drag &amp; drop</span>
+                        <span class="description">Drag several files out of the app</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 21)</span>
+                        <span class="title">Add copy conflict handling</span>
+                        <span class="description">Skip, overwrite, or rename when files/folders collide</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 22)</span>
+                        <span class="title">Add mkdir (F7) 📁</span>
+                        <span class="description">Folder creation with conflict handling and file watching</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 24)</span>
+                        <span class="title">Add file viewer (F3) 📄</span>
+                        <span class="description">Works for 10+ GB files instantly, with fast search</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 24)</span>
+                        <span class="title">Make "copy" operation safe</span>
+                        <span class="description">Check for writability, disk space, inode identity, path limits</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 25)</span>
+                        <span class="title">Add settings dialog ⚙️</span>
+                        <span class="description">Ark UI components, fuzzy search, 9+ sections.</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 26)</span>
+                        <span class="title">Edit keyboard shortcuts ⌨️</span>
+                        <span class="description">Click-to-edit, conflict detection, scope hierarchy,searchable</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 27)</span>
+                        <span class="title">Add local AI 🧠</span>
+                        <span class="description"
+                            >Privacy-first on-device LLM, folder name suggestions, no data leaves your Mac</span
+                        >
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jan 31)</span>
+                        <span class="title">Wire up Settings</span>
+                        <span class="description">Instant updates!</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Feb 4)</span>
+                        <span class="title">Add MTP support 📱</span>
+                        <span class="description">Copy files to/from Android phones and cameras very fast!</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Feb 10–27)</span>
+                        <span class="title">Add move and delete</span>
+                        <span class="description"
+                            >Implement remaining basic file operations to make this actually useful 😅</span
+                        >
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Feb 10)</span>
+                        <span class="title">Make app a drag &amp; drop target</span>
+                        <span class="description">Drag between panes and from Finder and other apps</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Feb 13)</span>
+                        <span class="title">Add renaming</span>
+                        <span class="description">To rename files and folders</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Feb 21)</span>
+                        <span class="title">Calculate folder sizes</span>
+                        <span class="description">See how big folders are, sort by size</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Feb 25)</span>
+                        <span class="title">Add tabs</span>
+                        <span class="description">For easy switching between folders</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Mar 1)</span>
+                        <span class="title">Add Linux support (alpha) 🐧</span>
+                        <span class="description">Volumes, file ops, trash, inotify, SMB, native icons</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Mar 7)</span>
+                        <span class="title">Add ⌘C ⌘V</span>
+                        <span class="description">To move files around with the clipboard</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Mar 9)</span>
+                        <span class="title">Add context menu actions</span>
+                        <span class="description">View, Copy, Move, New folder, and Delete from right-click</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Mar 11)</span>
+                        <span class="title">Add cloud AI support ☁️</span>
+                        <span class="description"
+                            >15 providers (OpenAI, Anthropic, Gemini, xAI, DeepSeek, OpenRouter, Ollama)</span
+                        >
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Mar 16)</span>
+                        <span class="title">Find files</span>
+                        <span class="description"
+                            >Find files instantly on all your drives, with AI-powered natural language search</span
+                        >
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Mar 23)</span>
+                        <span class="title">Add crash reporting</span>
+                        <span class="description">Opt-in crash reports to help improve stability, no PII</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Apr 10)</span>
+                        <span class="title">Direct SMB connections</span>
+                        <span class="description">~4x faster file ops via native smb2 protocol, auto-upgrade, manual server connections</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Apr 28)</span>
+                        <span class="title">Browse git!</span>
+                        <span class="description">Browse git history, branches, tags, stash, worktrees like normal folders. Copy out any old/alternative file versions.</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(May 6)</span>
+                        <span class="title">Dynamic text size</span>
+                        <span class="description">Zoom that considers macOS Accessibility text size. Text, icons, viewer all scale.</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(May 16)</span>
+                        <span class="title">Settings 1.0 ⚙️</span>
+                        <span class="description">Settings was an absolute mess with no real structure. Now it is actually nice to use.</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(May 19)</span>
+                        <span class="title">Cross-volume operations</span>
+                        <span class="description">Like direct MTP → SMB. Optimized ops, precise progress, cancellation, live updates.</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(May 21)</span>
+                        <span class="title">Polished UI ✨</span>
+                        <span class="description">Main window is flatter and simpler. Settings window got liquid glass design.</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(May 22)</span>
+                        <span class="title">Search redesign</span>
+                        <span class="description">Overall improved UX, recent searches, "Open in pane".</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(May 23)</span>
+                        <span class="title">AI-powered smart selection</span>
+                        <span class="description">Support queries like "Select all error logs from last week"</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(May 24)</span>
+                        <span class="title">Onboarding revamp 🚀</span>
+                        <span class="description">Guided first-launch wizard: Full Disk Access, AI provider, and optional setup.</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(May 29)</span>
+                        <span class="title">Downloads watcher 📥</span>
+                        <span class="description">Toast or native notification when a download lands; jump to the latest with ⌘J.</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jun 3)</span>
+                        <span class="title">Go to path</span>
+                        <span class="description">⌘G to jump anywhere: paste a path, ~ expansion, recent paths.</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={true} />
+                        <span class="date">(Jun 5)</span>
+                        <span class="title">Smarter copy and move ✨</span>
+                        <span class="description">Folders merge instead of prompting, same-volume moves are instant, per-file conflict handling.</span>
+                    </li>
+                </ul>
+            </section>
+
+            <!-- Coming soon -->
+            <section class="year-section">
+                <h2>Very soon</h2>
+                <ul class="milestone-list">
+                    <li>
+                        <CheckIcon checked={false} />
+                        <span class="title">AI-powered rename</span>
+                        <span class="description">"Name these screenshots based on contents in 50 chars each"</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={false} />
+                        <span class="title">AI-powered file organization</span>
+                        <span class="description">Clean up your Downloads folder, with 100% human oversight</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={false} />
+                        <span class="title">Support more file systems</span>
+                        <span class="description">S3 buckets, FTP(S), SFTP, SCP, WebDAV, NFS, etc.</span>
+                    </li>
+                </ul>
+            </section>
+
+            <section class="year-section">
+                <h2>Also soon</h2>
+                <ul class="milestone-list">
+                    <li>
+                        <CheckIcon checked={false} />
+                        <span class="title">Handle zips</span>
+                        <span class="description">Compress/extract files, browse/modify zips</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={false} />
+                        <span class="title">AI-powered "Tell me about this"</span>
+                        <span class="description">Right-click any file for a quick AI explanation</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={false} />
+                        <span class="title">Add plugins</span>
+                        <span class="description">Let you 🫵 extend Cmdr with your scripts and tools</span>
+                    </li>
+                    <li>
+                        <CheckIcon checked={false} />
+                        <span class="title">Add disk space visualizer</span>
+                        <span class="description"
+                            ><a
+                                href="https://grandperspectiv.sourceforge.net/HelpDocumentation/QuickStart.html"
+                                target="_blank">GrandPerspective</a
+                            >-style treemap built-in</span
+                        >
+                    </li>
+                    <li>
+                        <CheckIcon checked={false} />
+                        <span class="title">Add Windows and true Linux support</span>
+                        <span class="description">Bring Cmdr to more platforms</span>
+                    </li>
+                </ul>
+            </section>
+        </div>
+
+        <div class="mt-16">
+            <NewsletterInlineWrapper label="Wanna stay looped in?" />
+        </div>
+    </main>
+    <Footer />
+</Layout>
+
+<style>
+    .roadmap-content {
+        font-family: var(--font-sans) sans-serif;
+        line-height: 1.5;
+    }
+
+    .year-section {
+        margin-bottom: 2.5rem;
+    }
+
+    .year-section h2 {
+        margin-bottom: 1rem;
+        padding-bottom: 0.5rem;
+        border-bottom: 1px solid var(--color-border);
+        font-size: 1.5rem;
+        font-weight: 600;
+        color: var(--color-accent-text);
+    }
+
+    .milestone-list {
+        list-style: none;
+        padding: 0;
+        margin: 0;
+    }
+
+    .milestone-list li {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 0.5rem;
+        padding: 0.5rem 0;
+        border-bottom: 1px solid var(--color-border-subtle);
+    }
+
+    .milestone-list li:last-child {
+        border-bottom: none;
+    }
+
+    .title {
+        font-weight: 600;
+        color: var(--color-text-primary);
+    }
+
+    .description {
+        color: var(--color-text-secondary);
+    }
+
+    .date {
+        flex-shrink: 0;
+        color: var(--color-text-tertiary);
+        font-size: 0.875rem;
+        font-family: var(--font-mono) monospace;
+    }
+
+    /* Mobile: checkbox + date + title stay inline, description drops below */
+    @media (max-width: 640px) {
+        .description {
+            flex-basis: 100%;
+            padding-left: 1.75rem;
+        }
+    }
+</style>

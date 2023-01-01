@@ -1,0 +1,170 @@
+//! Volume stubs for Linux/non-macOS platforms.
+//!
+//! Provides a minimal volume implementation that returns the root filesystem
+//! and common Linux directories as "favorites".
+
+use serde::{Deserialize, Serialize};
+
+/// Category of a location item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum LocationCategory {
+    Favorite,
+    MainVolume,
+    AttachedVolume,
+    CloudDrive,
+    Network,
+    MobileDevice,
+}
+
+/// Information about a location (volume, folder, or cloud drive).
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeInfo {
+    pub id: String,
+    pub name: String,
+    pub path: String,
+    pub category: LocationCategory,
+    pub icon: Option<String>,
+    pub is_ejectable: bool,
+    /// Filesystem type (for example, "ext4", "apfs"). Stubs don't detect this.
+    pub fs_type: Option<String>,
+    /// Whether this volume supports trash operations.
+    pub supports_trash: bool,
+    /// Whether this location is read-only.
+    pub is_read_only: bool,
+    /// SMB connection state indicator. Always `None` on stub platforms.
+    pub smb_connection_state: Option<String>,
+    /// Negotiated USB link speed. Always `None` on stub platforms (no MTP).
+    pub usb_speed: Option<crate::usb_speed::UsbSpeed>,
+}
+
+/// Information about volume space.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct VolumeSpaceInfo {
+    pub total_bytes: u64,
+    pub available_bytes: u64,
+}
+
+/// Default volume ID for the root filesystem.
+pub const DEFAULT_VOLUME_ID: &str = "root";
+
+/// Lists all mounted volumes (Linux stub).
+#[tauri::command]
+#[specta::specta]
+pub fn list_volumes() -> Vec<VolumeInfo> {
+    let mut locations = Vec::new();
+    let home = dirs::home_dir().unwrap_or_default();
+
+    // Add favorites (common Linux directories)
+    let favorites = [
+        (home.join("Desktop"), "Desktop", "fav-desktop"),
+        (home.join("Documents"), "Documents", "fav-documents"),
+        (home.join("Downloads"), "Downloads", "fav-downloads"),
+    ];
+
+    for (path, name, id) in favorites {
+        if path.exists() {
+            locations.push(VolumeInfo {
+                id: id.to_string(),
+                name: name.to_string(),
+                path: path.to_string_lossy().to_string(),
+                category: LocationCategory::Favorite,
+                icon: None,
+                is_ejectable: false,
+                fs_type: None,
+                supports_trash: true,
+                is_read_only: false,
+                smb_connection_state: None,
+                usb_speed: None,
+            });
+        }
+    }
+
+    // Add root volume
+    locations.push(VolumeInfo {
+        id: DEFAULT_VOLUME_ID.to_string(),
+        name: "Root".to_string(),
+        path: "/".to_string(),
+        category: LocationCategory::MainVolume,
+        icon: None,
+        is_ejectable: false,
+        fs_type: None,
+        supports_trash: true,
+        is_read_only: false,
+        smb_connection_state: None,
+        usb_speed: None,
+    });
+
+    // Add home directory
+    locations.push(VolumeInfo {
+        id: "home".to_string(),
+        name: "Home".to_string(),
+        path: home.to_string_lossy().to_string(),
+        category: LocationCategory::Favorite,
+        icon: None,
+        is_ejectable: false,
+        fs_type: None,
+        supports_trash: true,
+        is_read_only: false,
+        smb_connection_state: None,
+        usb_speed: None,
+    });
+
+    locations
+}
+
+/// Gets the default volume ID (root filesystem).
+#[tauri::command]
+#[specta::specta]
+pub fn get_default_volume_id() -> String {
+    DEFAULT_VOLUME_ID.to_string()
+}
+
+/// Gets space information for a volume at the given path.
+#[tauri::command]
+#[specta::specta]
+pub fn get_volume_space(path: String) -> Option<VolumeSpaceInfo> {
+    use std::ffi::CString;
+
+    let c_path = CString::new(path).ok()?;
+
+    unsafe {
+        let mut stat: libc::statvfs = std::mem::zeroed();
+        if libc::statvfs(c_path.as_ptr(), &mut stat) == 0 {
+            let block_size = stat.f_frsize;
+            Some(VolumeSpaceInfo {
+                total_bytes: stat.f_blocks * block_size,
+                available_bytes: stat.f_bavail * block_size,
+            })
+        } else {
+            None
+        }
+    }
+}
+
+/// Result of resolving a path to its containing volume.
+#[derive(Debug, Clone, serde::Serialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PathVolumeResolution {
+    pub volume: Option<VolumeInfo>,
+    pub timed_out: bool,
+}
+
+/// Resolves a path to its containing volume (stub).
+#[tauri::command]
+#[specta::specta]
+pub fn resolve_path_volume(_path: String) -> PathVolumeResolution {
+    PathVolumeResolution {
+        volume: None,
+        timed_out: false,
+    }
+}
+
+/// Stub for volume watcher - does nothing on Linux.
+/// Kept for API compatibility but not called on Linux.
+#[allow(dead_code, reason = "API compatibility with macOS implementation")]
+pub fn start_volume_watcher<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {
+    // No-op on Linux - we don't watch for volume changes
+}

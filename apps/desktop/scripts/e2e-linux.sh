@@ -1,0 +1,606 @@
+#!/bin/bash
+# Run E2E tests in Docker (Linux environment)
+#
+# This script builds the Docker image if needed and runs the E2E tests
+# inside the container with the Tauri app mounted.
+#
+# Usage:
+#   ./scripts/e2e-linux.sh           # Run tests
+#   ./scripts/e2e-linux.sh --build   # Force rebuild Docker image
+#   ./scripts/e2e-linux.sh --shell   # Start interactive shell in container
+#   ./scripts/e2e-linux.sh --vnc     # Interactive VNC mode with hot reload
+#   ./scripts/e2e-linux.sh --clean   # Clean Linux build cache
+
+set -e
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+DESKTOP_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
+REPO_ROOT="$(cd "$DESKTOP_DIR/../.." && pwd)"
+IMAGE_NAME="cmdr-e2e"
+
+# ── Consolidated host-side cleanup (installed ONCE, before any branch) ────────
+# This script has several conditional concerns that each need teardown:
+#   - the VNC branch backs up and must restore the host .cargo/config.toml;
+#   - the main flow takes a machine-wide SMB lease (holder $$) that must be
+#     released so the shared stack downs at zero holders.
+# Each is runtime-guarded on a variable that stays empty until its resource
+# exists, so a single early `trap cleanup EXIT` covers every concern regardless
+# of which branch ran — the guards no-op the irrelevant clauses. Installing it
+# once up front avoids the old last-trap-wins footgun (multiple single-handler
+# `trap … EXIT` lines silently overwriting each other).
+#
+# NOTE: the cargo-restore and app-kill traps INSIDE the `docker run bash -c '…'`
+# strings stay where they are — they run in the container's own shell against
+# container-internal state (an ephemeral `--rm` filesystem, the container's app
+# PID) that this host-side handler cannot reach.
+cleanup() {
+    # SMB lease: release only if we acquired one (never down a stack we don't
+    # hold; the helper itself downs only at zero holders).
+    if [[ -n "${SMB_LEASE_HELD:-}" ]]; then
+        (cd "$REPO_ROOT/scripts/check" && go run ./smb-lease release "$$" 2>/dev/null) || true
+    fi
+    # Cargo config: restore the temporarily-cleared dev override if a backup
+    # exists (the VNC branch sets CARGO_CONFIG_BAK).
+    if [[ -n "${CARGO_CONFIG_BAK:-}" && -f "${CARGO_CONFIG_BAK:-}" ]]; then
+        mv "$CARGO_CONFIG_BAK" "$CARGO_CONFIG" 2>/dev/null || true
+    fi
+}
+trap cleanup EXIT
+
+# Docker volume names for persistent caches.
+# Each can be overridden via env var to a host path (starting with /) for CI,
+# where `actions/cache` can only cache host paths, not Docker named volumes.
+CARGO_VOLUME="${CARGO_VOLUME:-cmdr-cargo-cache}"
+TARGET_VOLUME="${TARGET_VOLUME:-cmdr-target-cache}"
+# Two node_modules volumes: one for monorepo root, one for apps/desktop
+# This prevents Linux binaries from contaminating the host's node_modules
+ROOT_NODE_MODULES_VOLUME="${ROOT_NODE_MODULES_VOLUME:-cmdr-root-node-modules-cache}"
+DESKTOP_NODE_MODULES_VOLUME="${DESKTOP_NODE_MODULES_VOLUME:-cmdr-desktop-node-modules-cache}"
+
+# Colors for output
+RED='\033[0;31m'
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+NC='\033[0m' # No Color
+
+log_info() {
+    echo -e "${GREEN}[INFO]${NC} $1"
+}
+
+log_warn() {
+    echo -e "${YELLOW}[WARN]${NC} $1"
+}
+
+log_error() {
+    echo -e "${RED}[ERROR]${NC} $1"
+}
+
+# Parse arguments
+FORCE_BUILD=false
+INTERACTIVE=false
+VNC_MODE=false
+CLEAN=false
+GREP_FILTER=""
+
+while [[ $# -gt 0 ]]; do
+    case $1 in
+        --build)
+            FORCE_BUILD=true
+            shift
+            ;;
+        --shell)
+            INTERACTIVE=true
+            shift
+            ;;
+        --vnc)
+            VNC_MODE=true
+            shift
+            ;;
+        --clean)
+            CLEAN=true
+            shift
+            ;;
+        --grep)
+            GREP_FILTER="$2"
+            shift 2
+            ;;
+        --help)
+            echo "Usage: $0 [OPTIONS]"
+            echo ""
+            echo "Options:"
+            echo "  --build           Force rebuild of Docker image"
+            echo "  --shell           Start interactive shell in container"
+            echo "  --vnc             Interactive VNC mode with hot reload (pnpm dev)"
+            echo "  --clean           Clean Linux build cache (forces rebuild)"
+            echo "  --grep <pattern>  Filter tests by title pattern (passed to Playwright --grep)"
+            echo "  --help            Show this help message"
+            exit 0
+            ;;
+        *)
+            shift
+            ;;
+    esac
+done
+
+# Check if Docker is available
+if ! command -v docker &> /dev/null; then
+    log_error "Docker is not installed or not in PATH"
+    exit 1
+fi
+
+# Clean build cache if requested
+if $CLEAN; then
+    log_info "Cleaning Linux build cache..."
+    docker volume rm "$CARGO_VOLUME" 2>/dev/null || true
+    docker volume rm "$TARGET_VOLUME" 2>/dev/null || true
+    docker volume rm "$ROOT_NODE_MODULES_VOLUME" 2>/dev/null || true
+    docker volume rm "$DESKTOP_NODE_MODULES_VOLUME" 2>/dev/null || true
+    log_info "Cache cleaned."
+    exit 0
+fi
+
+# Build Docker image if needed
+if $FORCE_BUILD || ! docker image inspect "$IMAGE_NAME" &> /dev/null; then
+    log_info "Building Docker image: $IMAGE_NAME"
+    docker build -t "$IMAGE_NAME" -f "$DESKTOP_DIR/test/e2e-linux/docker/Dockerfile" "$DESKTOP_DIR/test/e2e-linux/docker"
+fi
+
+# VNC mode: runs pnpm dev inside Docker with VNC for interactive debugging.
+# Does NOT require a pre-built binary; uses Vite + Tauri hot reload instead.
+if $VNC_MODE; then
+    log_info "Starting VNC mode with hot reload..."
+
+    # Temporarily clear .cargo/config.toml if present (local path patches don't exist in Docker)
+    CARGO_CONFIG="$DESKTOP_DIR/src-tauri/.cargo/config.toml"
+    CARGO_CONFIG_BAK=""
+    if [ -f "$CARGO_CONFIG" ]; then
+        # Restore is handled by the consolidated `cleanup()` EXIT trap at the top
+        # of the script (guarded on CARGO_CONFIG_BAK).
+        CARGO_CONFIG_BAK="${CARGO_CONFIG}.docker-bak"
+        cp "$CARGO_CONFIG" "$CARGO_CONFIG_BAK"
+        > "$CARGO_CONFIG"
+    fi
+
+    docker run -it --rm \
+        -v "$REPO_ROOT:/app" \
+        -v "$CARGO_VOLUME:/root/.cargo/registry" \
+        -v "$TARGET_VOLUME:/target" \
+        -v "$ROOT_NODE_MODULES_VOLUME:/app/node_modules" \
+        -v "$DESKTOP_NODE_MODULES_VOLUME:/app/apps/desktop/node_modules" \
+        -w /app \
+        -p 5990:5990 \
+        -p 6090:6090 \
+        -e VNC=1 \
+        -e CARGO_TARGET_DIR=/target \
+        -e TAURI_DEV_HOST=0.0.0.0 \
+        -e RUST_LOG=info \
+        "$IMAGE_NAME" \
+        bash -c '
+            set -e
+
+            # Install dev packages needed for Tauri build
+            apt-get update > /dev/null && apt-get install -y \
+                libwebkit2gtk-4.1-dev \
+                libayatana-appindicator3-dev \
+                librsvg2-dev \
+                libacl1-dev \
+                patchelf \
+                > /dev/null
+
+            # Install dependencies if needed (node_modules is a Docker volume)
+            # Compare lockfile hash to detect changes since last install
+            LOCK_HASH=$(md5sum /app/pnpm-lock.yaml | cut -c1-32)
+            if [ ! -f "/app/node_modules/.linux-installed" ] || [ "$(cat /app/node_modules/.linux-installed)" != "$LOCK_HASH" ]; then
+                echo "Installing Linux node_modules..."
+                pnpm install --frozen-lockfile
+                echo "$LOCK_HASH" > /app/node_modules/.linux-installed
+            fi
+
+            echo "Starting Cmdr in dev mode (Vite HMR + Tauri)..."
+            echo "Frontend edits on macOS will hot reload in ~1-3s."
+            echo "Rust edits require Ctrl+C and re-run."
+            echo ""
+            pnpm dev
+        '
+
+    log_info "VNC session ended."
+    exit 0
+fi
+
+# Always build: cargo handles incrementality (fast when nothing changed, correct when
+# something did). Skipping based on binary existence caused stale-binary bugs.
+log_info "Building Linux Tauri binary inside Docker..."
+
+docker run --rm \
+    -v "$REPO_ROOT:/app" \
+    -v "$CARGO_VOLUME:/root/.cargo/registry" \
+    -v "$TARGET_VOLUME:/target" \
+    -v "$ROOT_NODE_MODULES_VOLUME:/app/node_modules" \
+    -v "$DESKTOP_NODE_MODULES_VOLUME:/app/apps/desktop/node_modules" \
+    -w /app/apps/desktop \
+    -e CI=true \
+    -e CARGO_TARGET_DIR=/target \
+    "$IMAGE_NAME" \
+    bash -c '
+        set -e
+
+        # Detect architecture inside the container
+        ARCH=$(uname -m)
+        if [ "$ARCH" = "aarch64" ] || [ "$ARCH" = "arm64" ]; then
+            LINUX_TARGET="aarch64-unknown-linux-gnu"
+        else
+            LINUX_TARGET="x86_64-unknown-linux-gnu"
+        fi
+        echo "Detected architecture: $ARCH -> $LINUX_TARGET"
+
+        # Install Tauri build dependencies (dev packages)
+        apt-get update && apt-get install -y \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libacl1-dev \
+            patchelf
+
+        # Temporarily clear .cargo/config.toml if present -- it is a gitignored dev
+        # override that patches mtp-rs to a local path which does not exist in Docker.
+        # Uses trap to guarantee restore even if the build fails.
+        CARGO_CONFIG="/app/apps/desktop/src-tauri/.cargo/config.toml"
+        if [ -f "$CARGO_CONFIG" ]; then
+            cp "$CARGO_CONFIG" "${CARGO_CONFIG}.docker-bak"
+            > "$CARGO_CONFIG"
+            trap "mv ${CARGO_CONFIG}.docker-bak $CARGO_CONFIG 2>/dev/null || true" EXIT
+        fi
+
+        # Install dependencies if needed (node_modules is a Docker volume)
+        # Compare lockfile hash to detect changes since last install
+        LOCK_HASH=$(md5sum /app/pnpm-lock.yaml | cut -c1-32)
+        if [ ! -f "/app/node_modules/.linux-installed" ] || [ "$(cat /app/node_modules/.linux-installed)" != "$LOCK_HASH" ]; then
+            echo "Installing Linux node_modules..."
+            pnpm install --frozen-lockfile
+            echo "$LOCK_HASH" > /app/node_modules/.linux-installed
+        fi
+
+        echo "Building Tauri app for target: $LINUX_TARGET"
+        # --no-bundle to skip creating .deb/.rpm/.appimage (not needed for E2E tests)
+        pnpm tauri build --ci --target "$LINUX_TARGET" --no-bundle -- --features playwright-e2e,virtual-mtp,smb-e2e
+
+        # Write the target triple so the host script can find the binary
+        echo "$LINUX_TARGET" > /target/.linux-target
+    '
+
+LINUX_TARGET=$(docker run --rm --entrypoint cat -v "$TARGET_VOLUME:/target" "$IMAGE_NAME" /target/.linux-target 2>/dev/null)
+if [ -z "$LINUX_TARGET" ]; then
+    log_error "Build completed but target marker not found"
+    exit 1
+fi
+
+log_info "Using Linux target: $LINUX_TARGET"
+
+# The binary path inside the container (target volume is mounted at /target)
+# The binary is named "Cmdr" (capital C) not "cmdr"
+DOCKER_TAURI_BINARY="/target/$LINUX_TARGET/release/Cmdr"
+
+# ── SMB container management ────────────────────────────────────────────────
+# Start Docker SMB containers for network E2E tests. The E2E test container
+# joins the smb-consumer_default network so it can reach smb-consumer-guest:445
+# and smb-consumer-auth:445 by container name (no host port mapping needed).
+# Containers come from smb2's consumer test harness.
+
+SMB_SERVERS_DIR="$DESKTOP_DIR/test/smb-servers"
+SMB_NETWORK="smb-consumer_default"
+SMB_E2E_SERVICES=(smb-consumer-guest smb-consumer-auth smb-consumer-50shares smb-consumer-unicode)
+
+# probe_smb_ports returns 0 if every required service's published port 445
+# accepts TCP within $1 seconds, otherwise 1. NEVER replace this with a
+# blanket `sleep N`; see apps/desktop/test/CLAUDE.md "Testing principles".
+probe_smb_ports() {
+    local timeout="${1:-10}"
+    local deadline=$((SECONDS + timeout))
+    for service in "${SMB_E2E_SERVICES[@]}"; do
+        local host_port
+        host_port=$(docker compose -p smb-consumer port "$service" 445 2>/dev/null | awk -F: '{print $NF}')
+        if [ -z "$host_port" ]; then
+            return 1
+        fi
+        while ! (exec 3<>"/dev/tcp/127.0.0.1/$host_port") 2>/dev/null; do
+            if [ $SECONDS -ge $deadline ]; then
+                log_warn "  ! $service did not accept TCP on :$host_port within ${timeout}s"
+                return 1
+            fi
+            sleep 0.1
+        done
+        exec 3<&-
+        exec 3>&-
+    done
+    return 0
+}
+
+start_smb_containers() {
+    # Take this whole run's machine-wide SMB lease FIRST, holder $$ (this
+    # long-lived harness shell, distinct from the short-lived inner start.sh that
+    # runs as the "manual" holder — coexisting is fine, the helper is idempotent
+    # per holder). CI runs e2e-linux.sh DIRECTLY (never through check.sh), so the
+    # orchestrator's lease never exists for this job; the script must own its
+    # own. The lease is released by the consolidated cleanup() EXIT trap.
+    #
+    # Go-missing fallback: if the helper can't run we proceed with the legacy
+    # logic below (which shells out to start.sh, itself lease-aware) and never
+    # set SMB_LEASE_HELD, so cleanup() won't try to release a lease we don't hold.
+    if command -v go &> /dev/null; then
+        if (cd "$REPO_ROOT/scripts/check" && go run ./smb-lease acquire "$$" e2e); then
+            SMB_LEASE_HELD=1
+        else
+            log_warn "SMB lease helper failed; proceeding without a cross-worktree lease (legacy path)"
+        fi
+    else
+        log_warn "'go' not found; proceeding without a cross-worktree SMB lease (legacy path)"
+    fi
+
+    # Check that ALL four required containers are running. A prior `minimal` or
+    # `core` invocation leaves guest+auth up but not 50shares/unicode, so a
+    # guest-only check falsely reports "already running" and tests that need
+    # the other two fail with "Cannot reach smb-consumer-50shares".
+    #
+    # ALSO: "running" per `docker compose ps` only means the container is
+    # alive; smbd inside may be hung, OOM-killed, or still loading. We always
+    # follow the running-check with an active TCP probe; if it fails, we
+    # reconcile the SMB stack rather than letting the E2E run hit "Cannot reach"
+    # errors mid-test. See the case study in
+    # apps/desktop/test/CLAUDE.md "Testing principles".
+    local running
+    running=$(docker compose -p smb-consumer ps --services --filter status=running 2>/dev/null || true)
+    local all_running=true
+    for service in "${SMB_E2E_SERVICES[@]}"; do
+        if ! echo "$running" | grep -q "^${service}$"; then
+            all_running=false
+            break
+        fi
+    done
+
+    if $all_running; then
+        log_info "SMB containers already running; verifying smbd reachability..."
+        if probe_smb_ports 10; then
+            log_info "SMB containers healthy"
+        else
+            # Running-but-not-serving. NEVER blanket-`down` the shared stack:
+            # a sibling worktree's suite may be mid-run against it. Reconcile
+            # instead — `up -d` the e2e services under the lock (additive, no
+            # down, no force-recreate). If other leases are live, the sick stack
+            # is the first-comer's to manage; the probe below retries.
+            log_warn "SMB containers running but not serving; reconciling (no down)"
+            if command -v go &> /dev/null && (cd "$REPO_ROOT/scripts/check" && go run ./smb-lease reconcile e2e); then
+                : # reconciled under the lock
+            else
+                # Fallback (Go missing / helper broken): legacy down + restart.
+                log_warn "SMB reconcile helper unavailable; falling back to legacy down + restart"
+                docker compose -p smb-consumer down > /dev/null 2>&1 || true
+                "$SMB_SERVERS_DIR/start.sh" e2e
+            fi
+        fi
+    else
+        log_info "Starting SMB containers (e2e)..."
+        "$SMB_SERVERS_DIR/start.sh" e2e
+    fi
+
+    # Wait for the network to exist (docker compose creates it)
+    for i in $(seq 1 10); do
+        docker network inspect "$SMB_NETWORK" > /dev/null 2>&1 && break
+        sleep 1
+    done
+    if ! docker network inspect "$SMB_NETWORK" > /dev/null 2>&1; then
+        log_error "SMB network '$SMB_NETWORK' not found after starting containers"
+        exit 1
+    fi
+
+    # Final confirmation banner. Surfaces in the failing-test output (per the
+    # checker's filter) so an agent reading a failed run knows whether SMB
+    # came up healthy or not, without spelunking container state.
+    if probe_smb_ports 30; then
+        log_info "SMB e2e stack ready: all 4 containers accepting TCP on :445"
+    else
+        log_error "SMB e2e stack NOT ready after restart; aborting before tests"
+        docker compose -p smb-consumer ps
+        for service in "${SMB_E2E_SERVICES[@]}"; do
+            log_warn "--- last 30 lines of $service log ---"
+            docker compose -p smb-consumer logs --tail=30 "$service" || true
+        done
+        exit 1
+    fi
+}
+
+start_smb_containers
+
+# SMB env vars: inside the Docker network, containers are addressable by name on port 445
+# CMDR_MCP_ENABLED: release builds disable MCP by default; tests need it
+# --privileged: needed for mount -t cifs inside the container (SYS_ADMIN alone is
+# blocked by Docker's default seccomp profile which denies the mount syscall)
+SMB_ENV_ARGS="-e SMB_E2E_GUEST_HOST=smb-consumer-guest -e SMB_E2E_GUEST_PORT=445 -e SMB_E2E_AUTH_HOST=smb-consumer-auth -e SMB_E2E_AUTH_PORT=445 -e SMB_E2E_50SHARES_HOST=smb-consumer-50shares -e SMB_E2E_50SHARES_PORT=445 -e SMB_CONSUMER_50SHARES_PORT=445 -e SMB_E2E_UNICODE_HOST=smb-consumer-unicode -e SMB_E2E_UNICODE_PORT=445 -e SMB_CONSUMER_UNICODE_PORT=445 -e CMDR_MCP_ENABLED=true"
+SMB_DOCKER_ARGS="--privileged"
+
+if $INTERACTIVE; then
+    log_info "Starting interactive shell in container..."
+    log_info "Binary path: $DOCKER_TAURI_BINARY"
+    docker run -it --rm \
+        --network "$SMB_NETWORK" \
+        $SMB_DOCKER_ARGS \
+        -v "$REPO_ROOT:/app" \
+        -v "$CARGO_VOLUME:/root/.cargo/registry" \
+        -v "$TARGET_VOLUME:/target" \
+        -v "$ROOT_NODE_MODULES_VOLUME:/app/node_modules" \
+        -v "$DESKTOP_NODE_MODULES_VOLUME:/app/apps/desktop/node_modules" \
+        -w /app/apps/desktop \
+        -p 5900:5900 \
+        -e TAURI_BINARY="$DOCKER_TAURI_BINARY" \
+        -e CI=true \
+        -e "E2E_GREP=${GREP_FILTER:-}" \
+        $SMB_ENV_ARGS \
+        "$IMAGE_NAME" \
+        bash
+else
+    log_info "Running E2E tests in Docker..."
+    log_info "Binary path: $DOCKER_TAURI_BINARY"
+
+    # Pre-create the host JSON report file so Docker bind-mounts it as a
+    # file (without this, Docker creates a directory at the bind target on
+    # first run). `playwright.config.ts` reads $CMDR_E2E_JSON_REPORT and routes
+    # its `json` reporter there; we bind-mount the host file into the container
+    # so playwright writes through to the host. The report feeds
+    # `scripts/e2e-test-timings/` for macOS-vs-Linux per-test wall-clock
+    # comparisons. Truncating with `:>` instead of `touch` so a stale report
+    # from a previous run is overwritten cleanly.
+    #
+    # The CONTAINER-side path must NOT be under /tmp: /tmp is sticky (1777),
+    # and on hosts with `fs.protected_regular` (Ubuntu defaults, so GitHub
+    # runners) root in the container gets EACCES opening an O_CREAT file in a
+    # sticky dir when the bind-mounted file is owned by another uid (the
+    # runner user). Mounting at a root-owned non-sticky path sidesteps the
+    # sysctl. Locally (OrbStack maps the host uid to container root) both
+    # paths work, which is why this only ever failed in CI.
+    LINUX_E2E_JSON_REPORT="/tmp/cmdr-e2e-report-linux.json"
+    CONTAINER_E2E_JSON_REPORT="/e2e-report/cmdr-e2e-report-linux.json"
+    : > "$LINUX_E2E_JSON_REPORT"
+
+    # Capture the test exit code so we can run a post-flight diagnostic
+    # regardless of pass/fail, then re-propagate it as the script's status.
+    set +e
+    docker_test_status=0
+    docker run --rm \
+        --network "$SMB_NETWORK" \
+        $SMB_DOCKER_ARGS \
+        -v "$REPO_ROOT:/app" \
+        -v "$TARGET_VOLUME:/target" \
+        -v "$ROOT_NODE_MODULES_VOLUME:/app/node_modules" \
+        -v "$DESKTOP_NODE_MODULES_VOLUME:/app/apps/desktop/node_modules" \
+        -v "$LINUX_E2E_JSON_REPORT:$CONTAINER_E2E_JSON_REPORT" \
+        -w /app/apps/desktop \
+        -e TAURI_BINARY="$DOCKER_TAURI_BINARY" \
+        -e CI=true \
+        -e "E2E_GREP=${GREP_FILTER:-}" \
+        -e "CMDR_E2E_JSON_REPORT=$CONTAINER_E2E_JSON_REPORT" \
+        $SMB_ENV_ARGS \
+        "$IMAGE_NAME" \
+        bash -c '
+            set -e
+
+            # Install dependencies if needed (node_modules is a Docker volume)
+            # Compare lockfile hash to detect changes since last install
+            LOCK_HASH=$(md5sum /app/pnpm-lock.yaml | cut -c1-32)
+            if [ ! -f "/app/node_modules/.linux-installed" ] || [ "$(cat /app/node_modules/.linux-installed)" != "$LOCK_HASH" ]; then
+                echo "Installing Linux node_modules..."
+                pnpm install --frozen-lockfile
+                echo "$LOCK_HASH" > /app/node_modules/.linux-installed
+            fi
+
+            # Install the chromium browser binary, but NOT its apt deps.
+            # Playwright browsers live in /root/.cache (ephemeral), not in the
+            # node_modules volume, so they are reinstalled each container run.
+            # The tauri-playwright fixture still launches a real headless
+            # chromium under the hood even though no spec drives a browser
+            # directly, so the binary must be present or every test errors with
+            # "browserType.launch: Executable does not exist".
+            #
+            # We drop --with-deps because the apt step fails on the 26.04 base
+            # image: Playwright 1.59 only knows ubuntu 20.04/22.04/24.04, so
+            # playwright install --with-deps chromium errors with "does not
+            # support chromium on ubuntu24.04". The browser-binary download is
+            # fine: PLAYWRIGHT_HOST_PLATFORM_OVERRIDE (entrypoint.sh) maps it to
+            # the 24.04 build. The chromium runtime libs --with-deps would add
+            # (libnss3, libnspr4, libgbm1, libdrm2, libcups2, libxkbcommon0,
+            # libatspi2.0-0, libasound2t64, ...) are apt-installed directly in
+            # the Dockerfile instead, where plain apt on 26.04 has no Playwright
+            # version gate. Keep that Dockerfile list in sync with Playwright
+            # chromium deps if you bump the Playwright version.
+            #
+            # NOTE: this whole block runs inside a single-quoted bash -c string,
+            # so any apostrophe in these comments would close the quote and break
+            # the script. Keep comment prose apostrophe-free.
+            npx playwright install chromium
+
+            SOCKET_PATH="/tmp/tauri-playwright.sock"
+
+            # Canonical "under E2E" marker. Soft test hooks (delays,
+            # diagnostic logging) gate on this. See docs/testing.md.
+            export CMDR_E2E_MODE=1
+
+            # Isolated data dir, shared by the app (writes settings.json there
+            # via the CMDR_DATA_DIR precedence) and the test runner (specs that
+            # assert on persisted state, for example
+            # viewer-wordwrap-persistence.spec.ts, read the same path). Without
+            # it, that spec throws at collection time and no test runs at all.
+            export CMDR_DATA_DIR="/tmp/cmdr-e2e-data"
+            mkdir -p "$CMDR_DATA_DIR"
+
+            # Create fixtures via the shared helper
+            export CMDR_E2E_START_PATH
+            CMDR_E2E_START_PATH=$(npx tsx -e "import { createFixtures } from \"./test/e2e-shared/fixtures.js\"; console.log(createFixtures())" | tail -1)
+            echo "Fixtures at: $CMDR_E2E_START_PATH"
+
+            # Remove stale socket from a previous run
+            rm -f "$SOCKET_PATH"
+
+            # Launch the Tauri app in the background
+            echo "Starting Tauri app..."
+            "$TAURI_BINARY" &
+            APP_PID=$!
+            trap "kill $APP_PID 2>/dev/null; wait $APP_PID 2>/dev/null || true" EXIT
+
+            # Wait for the Unix socket to appear (timeout 30s)
+            echo "Waiting for playwright socket at $SOCKET_PATH..."
+            for i in $(seq 1 60); do
+                [ -S "$SOCKET_PATH" ] && break
+                if ! kill -0 $APP_PID 2>/dev/null; then
+                    echo "ERROR: Tauri app exited prematurely"
+                    exit 1
+                fi
+                sleep 0.5
+            done
+            if [ ! -S "$SOCKET_PATH" ]; then
+                echo "ERROR: Socket did not appear within 30s"
+                exit 1
+            fi
+            echo "Socket ready."
+
+            # Run Playwright tests. We deliberately do NOT pass --reporter
+            # here — the config (`playwright.config.ts`) declares both
+            # `list` (for human-readable progress in the check output) and
+            # `json` (for `scripts/e2e-test-timings/`). Passing `--reporter=list`
+            # would override that pair and drop the json output.
+            if [ -n "${E2E_GREP:-}" ]; then
+                npx playwright test \
+                    --config test/e2e-playwright/playwright.config.ts \
+                    --project tauri \
+                    --grep "$E2E_GREP"
+            else
+                npx playwright test \
+                    --config test/e2e-playwright/playwright.config.ts \
+                    --project tauri
+            fi
+        '
+    docker_test_status=$?
+    set -e
+
+    # Post-flight SMB probe: did the consumer containers survive the run?
+    # The pre-flight probe confirms TCP at start; this one tells us whether
+    # the same containers are still serving when the test phase exits.
+    # Diverging results (pre-flight OK, post-flight FAIL) point at containers
+    # dying mid-run (memory pressure, smbd crash) vs Cmdr-side bugs.
+    # Runs with `set +e` because we never want this diagnostic to mask the
+    # underlying test result.
+    set +e
+    if probe_smb_ports 5; then
+        log_info "SMB post-flight: all 4 containers still accepting TCP on :445"
+    else
+        log_warn "SMB post-flight: at least one container is no longer accepting TCP, likely died mid-run"
+        for service in "${SMB_E2E_SERVICES[@]}"; do
+            state=$(docker compose -p smb-consumer ps --format '{{.State}} {{.Status}}' "$service" 2>/dev/null | head -1)
+            log_warn "  $service: ${state:-unknown}"
+        done
+    fi
+    set -e
+
+    if [ "$docker_test_status" -ne 0 ]; then
+        exit "$docker_test_status"
+    fi
+fi
+
+log_info "Done!"

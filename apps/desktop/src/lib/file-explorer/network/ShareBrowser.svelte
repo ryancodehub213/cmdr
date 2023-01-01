@@ -1,0 +1,726 @@
+<script lang="ts">
+    /**
+     * ShareBrowser - displays shares on a network host.
+     * Shows login form when authentication is required.
+     */
+    import { onMount } from 'svelte'
+    import Button from '$lib/ui/Button.svelte'
+    import CommandBox from '$lib/ui/CommandBox.svelte'
+    import type { AuthMode, NetworkHost, ShareInfo, ShareListError } from '../types'
+    import {
+        getShareState,
+        fetchShares,
+        clearShareState,
+        setShareState,
+        setCredentialStatus,
+        forgetCredentials,
+    } from './network-store.svelte'
+    import {
+        listSharesWithCredentials,
+        saveSmbCredentials,
+        getSmbCredentials,
+        isUsingCredentialFileFallback,
+        updateKnownShare,
+    } from '$lib/tauri-commands'
+    import { addToast } from '$lib/ui/toast'
+    import { tooltip } from '$lib/tooltip/tooltip'
+    import { getNetworkTimeoutMs, getShareCacheTtlMs } from '$lib/settings/network-settings'
+    import NetworkLoginForm from './NetworkLoginForm.svelte'
+    import { handleNavigationShortcut } from '../navigation/keyboard-shortcuts'
+    import { updateLeftPaneState, updateRightPaneState, type PaneState, type PaneFileEntry } from '$lib/tauri-commands'
+
+    async function notifyIfUsingFileFallback(): Promise<void> {
+        if (await isUsingCredentialFileFallback()) {
+            addToast('Credentials stored locally (no system keyring detected)', {
+                level: 'info',
+                id: 'credential-file-fallback',
+            })
+        }
+    }
+
+    /** Row height for share list (matches Full list) */
+    const SHARE_ROW_HEIGHT = 20
+
+    interface Props {
+        /** The host we're browsing */
+        host: NetworkHost
+        /** Which pane this browser lives in (for MCP state sync) */
+        paneId?: 'left' | 'right'
+        /** Whether this pane is focused */
+        isFocused?: boolean
+        /** Auto-mount this share name after loading (from smb://host/share URL) */
+        autoMountShare?: string
+        /** Callback when user selects a share, includes credentials if auth was used */
+        onShareSelect?: (share: ShareInfo, credentials: { username: string; password: string } | null) => void
+        /** Callback to go back to host list */
+        onBack?: () => void
+    }
+
+    const { host, paneId, isFocused = false, autoMountShare, onShareSelect, onBack }: Props = $props()
+
+    // Local state
+    let shares = $state<ShareInfo[]>([])
+    let authMode = $state<AuthMode>('unknown')
+    let loading = $state(true)
+    let error = $state<ShareListError | null>(null)
+    let cursorIndex = $state(0)
+
+    // Sorted shares for display (case-insensitive alphabetical)
+    const sortedShares = $derived(
+        [...shares].sort((a, b) => a.name.localeCompare(b.name, undefined, { sensitivity: 'base' })),
+    )
+
+    // Login form state
+    let showLoginForm = $state(false)
+    let loginError = $state<string | undefined>()
+    let isConnecting = $state(false)
+
+    // Track authenticated credentials for mounting
+    let authenticatedCredentials = $state<{ username: string; password: string } | null>(null)
+
+    // Auto-mount tracking: track the last share we tried so the same prop value
+    // doesn't re-fire, but a new value (for example via "Copy path between panes"
+    // with cursor on a different share) does.
+    let lastAutoMountAttempt = $state<string | undefined>(undefined)
+
+    // Container tracking for PageUp/PageDown
+    let listContainer: HTMLDivElement | undefined = $state()
+    let containerHeight = $state(0)
+
+    // Load shares on mount
+    onMount(async () => {
+        await loadShares()
+    })
+
+    // Sync share list to MCP when shares or cursor change
+    $effect(() => {
+        void sortedShares.length
+        void cursorIndex
+        void loading
+        void syncPaneStateToMcp()
+    })
+
+    // Auto-mount a share if requested (from smb://host/share URL, or "Copy path
+    // between panes" with cursor on a share). Fires once per distinct prop value.
+    $effect(() => {
+        const shareName = autoMountShare
+        if (!shareName || shareName === lastAutoMountAttempt || loading || sortedShares.length === 0) return
+        lastAutoMountAttempt = shareName
+
+        const match = sortedShares.find(
+            (s) => s.name.localeCompare(shareName, undefined, { sensitivity: 'base' }) === 0,
+        )
+        if (match) {
+            void activateShare(match)
+        } else {
+            addToast(`Share '${shareName}' not found on ${host.name}`, { level: 'warn' })
+        }
+    })
+
+    /**
+     * Activates a share (Enter, double-click, or auto-mount). When the listing reported
+     * `creds_required` but we hold no credentials, route through the login form first
+     * instead of firing a doomed guest mount. This combination is real: on macOS the
+     * share-listing fallback (`smbutil view -N`) authenticates via the SYSTEM Keychain,
+     * which Cmdr can't reuse for mounting, so the list renders fine while
+     * `authenticatedCredentials` stays null.
+     */
+    async function activateShare(share: ShareInfo) {
+        // When creds are required but none are in memory, try Cmdr's stored password
+        // first. The share list often loads via the system Keychain (smbutil) without
+        // ever exercising our own creds, so a working password may already be saved.
+        if (authMode === 'creds_required' && !authenticatedCredentials) {
+            const stored = await loadStoredCredentials()
+            if (stored) {
+                authenticatedCredentials = stored
+            }
+        }
+
+        // Attempt the mount with whatever credentials we have (possibly none). Two
+        // cases this handles without ever pre-prompting:
+        //   - The share is already mounted → the backend short-circuits to the existing
+        //     mount (no auth), so reaching an already-mounted share just navigates.
+        //   - It genuinely needs auth we don't have → the mount fails and
+        //     `NetworkMountView` surfaces the login form (its mount-failure handler),
+        //     a single login surface with no dead end.
+        // Don't pre-prompt here on `creds_required`: that re-prompts for shares that are
+        // already mounted (the listing's `creds_required` says nothing about whether
+        // THIS share is currently mounted).
+        onShareSelect?.(share, authenticatedCredentials)
+    }
+
+    /** Reads Cmdr's stored credentials for this host, or null if none are saved. */
+    async function loadStoredCredentials(): Promise<{ username: string; password: string } | null> {
+        try {
+            const creds = await getSmbCredentials(host.name, null)
+            return { username: creds.username, password: creds.password }
+        } catch {
+            return null
+        }
+    }
+
+    /** Sync share list to MCP so agents see the same data as the UI. */
+    async function syncPaneStateToMcp() {
+        if (!paneId) return
+
+        try {
+            const files: PaneFileEntry[] = sortedShares.map((share) => ({
+                name: share.comment ? `${share.name}  comment="${share.comment}"` : share.name,
+                path: `smb://${host.ipAddress ?? host.name}/${share.name}`,
+                isDirectory: true,
+                size: null,
+                recursiveSize: null,
+                modified: null,
+                recursiveSizePending: null,            }))
+
+            const state: PaneState = {
+                path: `smb://${host.ipAddress ?? host.name}/`,
+                volumeId: 'network',
+                volumeName: `Network > ${host.name}`,
+                files,
+                cursorIndex,
+                viewMode: 'full',
+                selectedIndices: [],
+                totalFiles: sortedShares.length,
+                loadedStart: 0,
+                loadedEnd: sortedShares.length,
+            }
+
+            if (paneId === 'left') {
+                await updateLeftPaneState(state)
+            } else {
+                await updateRightPaneState(state)
+            }
+        } catch {
+            // Silently ignore sync errors
+        }
+    }
+
+    async function loadShares() {
+        loading = true
+        error = null
+
+        // Check if we have cached share state
+        const cachedState = getShareState(host.id)
+        if (cachedState?.status === 'loaded') {
+            shares = cachedState.result.shares
+            authMode = cachedState.result.authMode
+            loading = false
+            return
+        }
+        if (cachedState?.status === 'error') {
+            // If auth required, try stored credentials first (keep loading indicator)
+            if (cachedState.error.type === 'auth_required' || cachedState.error.type === 'signing_required') {
+                const success = await tryStoredCredentials()
+                if (success) {
+                    loading = false
+                    return
+                }
+                // No stored credentials, show login form
+                showLoginForm = true
+                error = cachedState.error
+                loading = false
+                return
+            }
+            // Non-auth error (host_unreachable, timeout, etc.): the user is
+            // explicitly opening the host, so retry. The initial background
+            // prefetch may have run before the host was ready.
+        }
+
+        // Fetch shares
+        try {
+            const result = await fetchShares(host)
+            shares = result.shares
+            authMode = result.authMode
+        } catch (e) {
+            const shareError = e as ShareListError
+
+            // If auth required, try stored credentials first (keep loading indicator)
+            if (shareError.type === 'auth_required' || shareError.type === 'signing_required') {
+                const success = await tryStoredCredentials()
+                if (success) {
+                    loading = false
+                    return
+                }
+                // No stored credentials, show login form
+                showLoginForm = true
+            }
+            error = shareError
+        } finally {
+            loading = false
+        }
+    }
+
+    /** Try to use stored credentials. Returns true if shares were loaded. */
+    async function tryStoredCredentials(): Promise<boolean> {
+        const serverName = host.name
+
+        // Try to get credentials directly - don't check hasSmbCredentials first
+        // as that causes an extra Keychain dialog (each Keychain access = 1 dialog)
+        try {
+            const creds = await getSmbCredentials(serverName, null)
+            // Store credentials in memory for mounting later
+            authenticatedCredentials = { username: creds.username, password: creds.password }
+            await connectWithCredentials(creds.username, creds.password, false)
+            // connectWithCredentials never throws. It sets loginError on failure.
+            // Only return true if shares were actually loaded.
+            return shares.length > 0
+        } catch {
+            // No stored credentials or retrieval failed
+            return false
+        }
+    }
+
+    async function connectWithCredentials(
+        username: string | null,
+        password: string | null,
+        rememberInKeychain: boolean,
+    ) {
+        isConnecting = true
+        loginError = undefined
+
+        try {
+            // Clear cached state to force refetch
+            clearShareState(host.id)
+
+            const result = await listSharesWithCredentials(
+                host.id,
+                host.hostname ?? host.name,
+                host.ipAddress,
+                host.port,
+                username,
+                password,
+                getNetworkTimeoutMs(),
+                getShareCacheTtlMs(),
+            )
+
+            shares = result.shares
+            authMode = result.authMode
+            error = null
+            showLoginForm = false
+
+            // Update global share state so NetworkBrowser shows correct info
+            setShareState(host.id, result)
+
+            // Update credential status
+            setCredentialStatus(host.name, username ? 'has_creds' : 'no_creds')
+
+            // Store credentials for mounting (empty password is valid for SMB)
+            if (username !== null) {
+                authenticatedCredentials = { username, password: password ?? '' }
+            } else {
+                authenticatedCredentials = null
+            }
+
+            // Save credentials to Keychain if requested
+            if (rememberInKeychain && username !== null && password !== null) {
+                await saveSmbCredentials(host.name, null, username, password)
+                await notifyIfUsingFileFallback()
+            }
+
+            // Update known shares store
+            await updateKnownShare(
+                host.name,
+                '', // Server-level, not share-specific
+                username ? 'credentials' : 'guest',
+                authMode === 'guest_allowed' ? 'guest_or_credentials' : 'credentials_only',
+                username,
+            )
+        } catch (e) {
+            const shareError = e as ShareListError
+            if (shareError.type === 'auth_failed') {
+                // Mark credentials as failed
+                setCredentialStatus(host.name, 'failed')
+            }
+            loginError = loginErrorMessageFor(shareError)
+        } finally {
+            isConnecting = false
+        }
+    }
+
+    /** User-facing message for a failed sign-in attempt. */
+    function loginErrorMessageFor(shareError: ShareListError): string {
+        if (shareError.type === 'auth_failed') {
+            return 'Invalid username or password. Please try again.'
+        }
+        if (shareError.type === 'auth_required' || shareError.type === 'signing_required') {
+            return 'Authentication required. Please enter your credentials.'
+        }
+        return shareError.message || `Connection failed: ${shareError.type}`
+    }
+
+    function handleConnect(username: string | null, password: string | null, rememberInKeychain: boolean) {
+        void connectWithCredentials(username, password, rememberInKeychain)
+    }
+
+    function handleCancel() {
+        // The ShareBrowser login form only appears when the share LISTING itself needs
+        // auth (see `loadShares`); cancelling it means "don't sign in" → back to the
+        // host list. (Share-activation auth is handled by NetworkMountView's
+        // mount-failure form, not here.)
+        showLoginForm = false
+        loginError = undefined
+        onBack?.()
+    }
+
+    /** Move cursor to a specific index (used by MCP move_cursor tool). */
+    export function setCursorIndex(index: number) {
+        cursorIndex = Math.max(0, Math.min(index, sortedShares.length - 1))
+        scrollToIndex(cursorIndex)
+    }
+
+    /** Find a share by name, returns its index or -1. */
+    export function findItemIndex(name: string): number {
+        return sortedShares.findIndex((s) => s.name.toLowerCase() === name.toLowerCase())
+    }
+
+    /**
+     * Returns the share under the cursor, or `null` when nothing valid is highlighted
+     * (login form, empty list, out-of-range index). Consumed by the
+     * "Copy path between panes" command so cursor-on-share mounts that share on the
+     * target pane.
+     */
+    // noinspection JSUnusedGlobalSymbols -- used dynamically by NetworkMountView
+    export function getShareUnderCursor(): ShareInfo | null {
+        if (showLoginForm) return null
+        if (cursorIndex < 0 || cursorIndex >= sortedShares.length) return null
+        return sortedShares[cursorIndex]
+    }
+
+    /** Opens the share under the cursor — same action Enter triggers. */
+    // noinspection JSUnusedGlobalSymbols -- used dynamically by NetworkMountView / MCP
+    export function openCursorItem(): void {
+        if (cursorIndex >= 0 && cursorIndex < sortedShares.length) {
+            void activateShare(sortedShares[cursorIndex])
+        }
+    }
+
+    function handleShareClick(index: number) {
+        cursorIndex = index
+    }
+
+    function handleShareDoubleClick(index: number) {
+        if (index >= 0 && index < sortedShares.length) {
+            void activateShare(sortedShares[index])
+        }
+    }
+
+    /** Scrolls to make the cursor visible */
+    function scrollToIndex(index: number) {
+        if (!listContainer) return
+        const targetTop = index * SHARE_ROW_HEIGHT
+        const targetBottom = targetTop + SHARE_ROW_HEIGHT
+        const scrollTop = listContainer.scrollTop
+        const viewportBottom = scrollTop + containerHeight
+
+        if (targetTop < scrollTop) {
+            listContainer.scrollTop = targetTop
+        } else if (targetBottom > viewportBottom) {
+            listContainer.scrollTop = targetBottom - containerHeight
+        }
+    }
+
+    function handleArrowKey(key: string): boolean {
+        const lastIndex = sortedShares.length - 1
+        const newIndex =
+            key === 'ArrowDown'
+                ? Math.min(cursorIndex + 1, lastIndex)
+                : key === 'ArrowUp'
+                  ? Math.max(cursorIndex - 1, 0)
+                  : key === 'ArrowLeft'
+                    ? 0
+                    : key === 'ArrowRight'
+                      ? lastIndex
+                      : null
+        if (newIndex === null) return false
+        cursorIndex = newIndex
+        scrollToIndex(cursorIndex)
+        return true
+    }
+
+    /** `⌘←` / `⌘→` belong to "Copy path between panes" (document-level dispatch). */
+    function isCopyPathBetweenPanesShortcut(e: KeyboardEvent): boolean {
+        return e.metaKey && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')
+    }
+
+    export function handleKeyDown(e: KeyboardEvent): boolean {
+        if (showLoginForm) {
+            // Login form handles its own keyboard events
+            if (e.key === 'Escape') {
+                handleCancel()
+                return true
+            }
+            return false
+        }
+
+        if (sortedShares.length === 0) return false
+
+        // Try centralized navigation shortcuts first (PageUp, PageDown, Home, End, Option+arrows)
+        const visibleItems = Math.max(1, Math.floor(containerHeight / SHARE_ROW_HEIGHT))
+        const navResult = handleNavigationShortcut(e, {
+            currentIndex: cursorIndex,
+            totalCount: sortedShares.length,
+            visibleItems,
+        })
+        if (navResult?.handled) {
+            e.preventDefault()
+            cursorIndex = navResult.newIndex
+            scrollToIndex(cursorIndex)
+            return true
+        }
+
+        if (isCopyPathBetweenPanesShortcut(e)) return false
+        if (['ArrowDown', 'ArrowUp', 'ArrowLeft', 'ArrowRight'].includes(e.key)) {
+            e.preventDefault()
+            return handleArrowKey(e.key)
+        }
+
+        // Handle action keys
+        if (e.key === 'Enter') {
+            e.preventDefault()
+            if (cursorIndex >= 0 && cursorIndex < sortedShares.length) {
+                void activateShare(sortedShares[cursorIndex])
+            }
+            return true
+        }
+
+        if (e.key === 'Escape' || e.key === 'Backspace') {
+            e.preventDefault()
+            onBack?.()
+            return true
+        }
+
+        return false
+    }
+
+    async function handleForgetPassword() {
+        try {
+            await forgetCredentials(host.name)
+            authenticatedCredentials = null
+            addToast(`Forgot saved password for ${host.name}`, { level: 'success' })
+        } catch {
+            addToast(`Couldn't delete saved password`, { level: 'error' })
+        }
+    }
+
+    function handleRetry() {
+        error = null
+        showLoginForm = false
+        clearShareState(host.id)
+        void loadShares()
+    }
+</script>
+
+<div class="share-browser" class:is-focused={isFocused}>
+    {#if showLoginForm}
+        <NetworkLoginForm
+            {host}
+            {authMode}
+            errorMessage={loginError}
+            {isConnecting}
+            onConnect={handleConnect}
+            onCancel={handleCancel}
+        />
+    {:else if loading}
+        <div class="loading-state">
+            <span class="spinner spinner-md"></span>
+            Connecting to {host.name}...
+        </div>
+    {:else if error && !showLoginForm}
+        <div class="error-state">
+            <div class="error-icon">❌</div>
+            <div class="error-title">Couldn't connect to {host.name}</div>
+            <div class="error-message">{error.message || error.type}</div>
+            {#if error.type === 'missing_dependency' && error.installCommand}
+                <CommandBox command={error.installCommand} />
+                <div class="error-actions">
+                    <Button variant="secondary" onclick={handleRetry}>Retry</Button>
+                    <Button variant="secondary" onclick={onBack}>Back</Button>
+                </div>
+            {:else}
+                <div class="error-actions">
+                    <Button variant="secondary" onclick={handleRetry}>Retry</Button>
+                    <Button variant="secondary" onclick={() => (showLoginForm = true)}>Sign in</Button>
+                    <Button variant="secondary" onclick={onBack}>Back</Button>
+                </div>
+            {/if}
+        </div>
+    {:else if sortedShares.length === 0}
+        <div class="empty-state">
+            <div class="empty-icon">📁</div>
+            <div class="empty-title">No shares available</div>
+            <div class="empty-message">This host has no accessible shares, or authentication is needed.</div>
+            <div class="error-actions">
+                <Button variant="secondary" onclick={() => (showLoginForm = true)}>Sign in</Button>
+                <Button variant="secondary" onclick={onBack}>Back</Button>
+            </div>
+        </div>
+    {:else}
+        <div class="header-row">
+            <Button variant="secondary" size="mini" onclick={onBack}>← Back</Button>
+            <span class="host-name">{host.name}</span>
+            {#if authenticatedCredentials}
+                <button
+                    class="forget-password-btn"
+                    onclick={handleForgetPassword}
+                    use:tooltip={'Remove saved password from Keychain'}
+                >
+                    🔑 Forget saved password
+                </button>
+            {/if}
+            <span class="share-count">{sortedShares.length} {sortedShares.length === 1 ? 'share' : 'shares'}</span>
+        </div>
+        <div class="share-list" bind:this={listContainer} bind:clientHeight={containerHeight}>
+            {#each sortedShares as share, index (share.name)}
+                <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+                <div
+                    class="share-row"
+                    class:is-under-cursor={index === cursorIndex}
+                    class:is-focused-and-under-cursor={isFocused && index === cursorIndex}
+                    role="listitem"
+                    onclick={() => {
+                        handleShareClick(index)
+                    }}
+                    ondblclick={() => {
+                        handleShareDoubleClick(index)
+                    }}
+                    onkeydown={() => {}}
+                >
+                    <span class="share-icon">📁</span>
+                    <span class="share-name">{share.name}</span>
+                    {#if share.comment}
+                        <span class="share-comment">{share.comment}</span>
+                    {/if}
+                </div>
+            {/each}
+        </div>
+    {/if}
+</div>
+
+<style>
+    .share-browser {
+        display: flex;
+        flex-direction: column;
+        height: 100%;
+        font-size: var(--font-size-sm);
+        font-family: var(--font-system), sans-serif;
+    }
+
+    .loading-state,
+    .error-state,
+    .empty-state {
+        display: flex;
+        flex-direction: column;
+        align-items: center;
+        justify-content: center;
+        height: 100%;
+        padding: var(--spacing-xl);
+        gap: var(--spacing-md);
+        color: var(--color-text-secondary);
+    }
+
+    .error-icon,
+    .empty-icon {
+        /* stylelint-disable-next-line declaration-property-value-disallowed-list -- emoji icon, outside type scale */
+        font-size: 32px;
+    }
+
+    .error-title,
+    .empty-title {
+        font-size: var(--font-size-lg);
+        font-weight: 500;
+        color: var(--color-text-primary);
+    }
+
+    .error-message,
+    .empty-message {
+        font-size: var(--font-size-sm);
+        color: var(--color-text-tertiary);
+        text-align: center;
+    }
+
+    .error-actions {
+        display: flex;
+        gap: var(--spacing-sm);
+        margin-top: var(--spacing-sm);
+    }
+
+    .header-row {
+        display: flex;
+        align-items: center;
+        gap: var(--spacing-md);
+        padding: var(--spacing-sm) var(--spacing-md);
+        background-color: var(--color-bg-secondary);
+        border-bottom: 1px solid var(--color-border-strong);
+    }
+
+    .host-name {
+        font-weight: 500;
+        color: var(--color-text-primary);
+    }
+
+    .forget-password-btn {
+        display: flex;
+        align-items: center;
+        gap: var(--spacing-xs);
+        /* stylelint-disable-next-line declaration-property-value-disallowed-list */
+        padding: 1px var(--spacing-sm);
+        font-family: var(--font-system), sans-serif;
+        font-size: calc(var(--font-size-sm) * 0.9);
+        color: var(--color-text-tertiary);
+        background: none;
+        border: 1px solid transparent;
+        border-radius: var(--radius-sm);
+    }
+
+    .forget-password-btn:hover {
+        color: var(--color-text-secondary);
+        border-color: var(--color-border);
+        background-color: var(--color-bg-tertiary);
+    }
+
+    .share-count {
+        color: var(--color-text-tertiary);
+        margin-left: auto;
+    }
+
+    .share-list {
+        flex: 1;
+        overflow-y: auto;
+    }
+
+    .share-row {
+        display: flex;
+        align-items: center;
+        gap: var(--spacing-sm);
+        height: 20px;
+        padding: var(--spacing-xxs) var(--spacing-sm);
+        cursor: default;
+    }
+
+    .share-row.is-under-cursor {
+        background-color: var(--color-cursor-inactive);
+    }
+
+    .share-row.is-focused-and-under-cursor {
+        background-color: var(--color-cursor-active);
+    }
+
+    .share-icon {
+        font-size: var(--font-size-lg);
+    }
+
+    .share-name {
+        font-weight: 500;
+    }
+
+    .share-comment {
+        color: var(--color-text-tertiary);
+        margin-left: auto;
+        font-size: var(--font-size-sm);
+    }
+
+    .share-row.is-focused-and-under-cursor .share-comment {
+        color: var(--color-text-secondary);
+    }
+</style>

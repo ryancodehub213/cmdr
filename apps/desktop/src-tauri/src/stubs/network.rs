@@ -1,0 +1,474 @@
+//! Network stubs for Linux/non-macOS platforms.
+//!
+//! Provides minimal implementations that return empty results.
+//! Network browsing is not supported on Linux in this stub implementation.
+
+use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
+
+// ============================================================================
+// Types (mirroring the macOS implementation)
+// ============================================================================
+
+/// Whether a host was discovered via mDNS or added manually.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum HostSource {
+    Discovered,
+    Manual,
+}
+
+impl Default for HostSource {
+    fn default() -> Self {
+        Self::Discovered
+    }
+}
+
+/// A discovered network host.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct NetworkHost {
+    pub id: String,
+    pub name: String,
+    pub hostname: Option<String>,
+    pub ip_address: Option<String>,
+    pub port: u16,
+    #[serde(default)]
+    pub source: HostSource,
+}
+
+/// State of network discovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DiscoveryState {
+    Idle,
+    Searching,
+    Active,
+}
+
+/// Authentication mode detected for a host.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthMode {
+    GuestAllowed,
+    CredsRequired,
+    Unknown,
+}
+
+/// Information about a discovered share.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareInfo {
+    pub name: String,
+    pub is_disk: bool,
+    pub comment: Option<String>,
+}
+
+/// Result of a share listing operation.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ShareListResult {
+    pub shares: Vec<ShareInfo>,
+    pub auth_mode: AuthMode,
+    pub from_cache: bool,
+}
+
+/// Error types for share listing operations.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case", tag = "type")]
+pub enum ShareListError {
+    HostUnreachable {
+        message: String,
+    },
+    Timeout {
+        message: String,
+    },
+    AuthRequired {
+        message: String,
+    },
+    SigningRequired {
+        message: String,
+    },
+    AuthFailed {
+        message: String,
+    },
+    ProtocolError {
+        message: String,
+    },
+    ResolutionFailed {
+        message: String,
+    },
+    MissingDependency {
+        message: String,
+        #[serde(rename = "installCommand")]
+        install_command: Option<String>,
+    },
+}
+
+/// Connection mode used for the last successful connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ConnectionMode {
+    Guest,
+    Credentials,
+}
+
+/// Authentication options available for a share.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthOptions {
+    GuestOnly,
+    CredentialsOnly,
+    GuestOrCredentials,
+}
+
+/// Information about a known network share.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct KnownNetworkShare {
+    pub server_name: String,
+    pub share_name: String,
+    pub protocol: String,
+    pub last_connected_at: String,
+    pub last_connection_mode: ConnectionMode,
+    pub last_known_auth_options: AuthOptions,
+    pub username: Option<String>,
+}
+
+/// Credentials for SMB authentication.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct SmbCredentials {
+    pub username: String,
+    pub password: String,
+}
+
+/// Error types for Keychain operations.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case", tag = "type", content = "message")]
+pub enum KeychainError {
+    NotFound(String),
+    AccessDenied(String),
+    Other(String),
+}
+
+/// Result of a successful mount operation.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct MountResult {
+    pub mount_path: String,
+    pub already_mounted: bool,
+}
+
+/// Errors that can occur during mount operations.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MountError {
+    HostUnreachable { message: String },
+    ShareNotFound { message: String },
+    AuthRequired { message: String },
+    AuthFailed { message: String },
+    PermissionDenied { message: String },
+    Timeout { message: String },
+    Cancelled { message: String },
+    ProtocolError { message: String },
+    MountPathConflict { message: String },
+}
+
+/// Result of connecting to a manual server.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct ManualConnectResult {
+    pub host: NetworkHost,
+    pub share_path: Option<String>,
+}
+
+// ============================================================================
+// Commands
+// ============================================================================
+
+/// Gets all currently discovered network hosts (stub: returns empty).
+#[tauri::command]
+#[specta::specta]
+pub fn list_network_hosts() -> Vec<NetworkHost> {
+    vec![]
+}
+
+/// Gets the current discovery state (stub: always idle).
+#[tauri::command]
+#[specta::specta]
+pub fn get_network_discovery_state() -> DiscoveryState {
+    DiscoveryState::Idle
+}
+
+/// Resolves a network host by ID (stub: returns None).
+#[tauri::command]
+#[specta::specta]
+pub async fn resolve_host(_host_id: String) -> Option<NetworkHost> {
+    None
+}
+
+/// Lists shares available on a network host (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub async fn list_shares_on_host(
+    _host_id: String,
+    hostname: String,
+    _ip_address: Option<String>,
+    _port: u16,
+) -> Result<ShareListResult, ShareListError> {
+    Err(ShareListError::ProtocolError {
+        message: format!("Network browsing not supported on Linux (host: {})", hostname),
+    })
+}
+
+/// Prefetches shares for a host (stub: no-op).
+#[tauri::command]
+#[specta::specta]
+pub async fn prefetch_shares(_host_id: String, _hostname: String, _ip_address: Option<String>, _port: u16) {
+    // No-op
+}
+
+/// Gets auth mode detected for a host (stub: returns Unknown).
+#[tauri::command]
+#[specta::specta]
+pub fn get_host_auth_mode(_host_id: String) -> AuthMode {
+    AuthMode::Unknown
+}
+
+/// Gets all known network shares (stub: returns empty).
+#[tauri::command]
+#[specta::specta]
+pub fn get_known_shares() -> Vec<KnownNetworkShare> {
+    vec![]
+}
+
+/// Gets a specific known share by server and share name (stub: returns None).
+#[tauri::command]
+#[specta::specta]
+pub fn get_known_share_by_name(_server_name: String, _share_name: String) -> Option<KnownNetworkShare> {
+    None
+}
+
+/// Updates or adds a known network share (stub: no-op).
+#[tauri::command]
+#[specta::specta]
+pub fn update_known_share(
+    _app: tauri::AppHandle,
+    _server_name: String,
+    _share_name: String,
+    _last_connection_mode: ConnectionMode,
+    _last_known_auth_options: AuthOptions,
+    _username: Option<String>,
+) {
+    // No-op
+}
+
+/// Gets username hints for servers (stub: returns empty).
+#[tauri::command]
+#[specta::specta]
+pub fn get_username_hints() -> HashMap<String, String> {
+    HashMap::new()
+}
+
+/// Saves SMB credentials (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub fn save_smb_credentials(
+    _server: String,
+    _share: Option<String>,
+    _username: String,
+    _password: String,
+) -> Result<(), KeychainError> {
+    Err(KeychainError::Other("Keychain not supported on Linux".to_string()))
+}
+
+/// Retrieves SMB credentials (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub fn get_smb_credentials(_server: String, _share: Option<String>) -> Result<SmbCredentials, KeychainError> {
+    Err(KeychainError::NotFound("Keychain not supported on Linux".to_string()))
+}
+
+/// Checks if credentials exist (stub: returns false).
+#[tauri::command]
+#[specta::specta]
+pub fn has_smb_credentials(_server: String, _share: Option<String>) -> bool {
+    false
+}
+
+/// Deletes SMB credentials (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub fn delete_smb_credentials(_server: String, _share: Option<String>) -> Result<(), KeychainError> {
+    Err(KeychainError::NotFound(
+        "Credential storage not supported on this platform".to_string(),
+    ))
+}
+
+/// Returns whether credential storage is using file fallback (stub: always false).
+#[tauri::command]
+#[specta::specta]
+pub fn is_using_credential_file_fallback() -> bool {
+    false
+}
+
+/// Lists shares with credentials (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub async fn list_shares_with_credentials(
+    _host_id: String,
+    hostname: String,
+    _ip_address: Option<String>,
+    _port: u16,
+    _username: Option<String>,
+    _password: Option<String>,
+) -> Result<ShareListResult, ShareListError> {
+    Err(ShareListError::ProtocolError {
+        message: format!("Network browsing not supported on Linux (host: {})", hostname),
+    })
+}
+
+/// Mounts an SMB share (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub async fn mount_network_share(
+    server: String,
+    share: String,
+    _username: Option<String>,
+    _password: Option<String>,
+) -> Result<MountResult, MountError> {
+    Err(MountError::ProtocolError {
+        message: format!("SMB mounting not supported on Linux ({}//{})", server, share),
+    })
+}
+
+/// Result of an SMB volume upgrade attempt (stub version mirrors real type).
+#[derive(serde::Serialize, specta::Type)]
+#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UpgradeResult {
+    NetworkError { message: String },
+}
+
+/// Upgrades an SMB volume to use direct smb2 (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub async fn upgrade_to_smb_volume(_volume_id: String, _app_handle: tauri::AppHandle) -> Result<UpgradeResult, String> {
+    Ok(UpgradeResult::NetworkError {
+        message: "Direct SMB connection not supported on this platform".to_string(),
+    })
+}
+
+/// Upgrades an SMB volume with explicit credentials (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub async fn upgrade_to_smb_volume_with_credentials(
+    _volume_id: String,
+    _username: Option<String>,
+    _password: Option<String>,
+    _remember_in_keychain: bool,
+    _app_handle: tauri::AppHandle,
+) -> Result<UpgradeResult, String> {
+    Ok(UpgradeResult::NetworkError {
+        message: "Direct SMB connection not supported on this platform".to_string(),
+    })
+}
+
+/// Reconnects an SMB volume (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub async fn reconnect_smb_volume(_volume_id: String) -> Result<(), String> {
+    Err("Direct SMB connection not supported on this platform".to_string())
+}
+
+/// Reconnects an SMB volume with credentials (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub async fn reconnect_smb_volume_with_credentials(
+    _volume_id: String,
+    _username: String,
+    _password: String,
+) -> Result<(), String> {
+    Err("Direct SMB connection not supported on this platform".to_string())
+}
+
+/// Probe for a Finder-saved SMB password (stub: always false).
+#[tauri::command]
+#[specta::specta]
+pub async fn system_has_saved_smb_password(_volume_id: String) -> Result<bool, String> {
+    Ok(false)
+}
+
+/// Upgrades an SMB volume using a saved system password (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub async fn upgrade_to_smb_volume_using_saved_password(
+    _volume_id: String,
+    _app_handle: tauri::AppHandle,
+) -> Result<UpgradeResult, String> {
+    Ok(UpgradeResult::NetworkError {
+        message: "Reading saved SMB passwords is only supported on macOS".to_string(),
+    })
+}
+
+/// Disconnects an SMB volume (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub async fn disconnect_smb_volume(_volume_id: String) -> Result<(), String> {
+    Err("Direct SMB connection not supported on this platform".to_string())
+}
+
+/// Connects to a manual server (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub async fn connect_to_server(_address: String, _app_handle: tauri::AppHandle) -> Result<ManualConnectResult, String> {
+    Err("Manual server connection not supported on this platform".to_string())
+}
+
+/// Removes a manual server (stub: returns error).
+#[tauri::command]
+#[specta::specta]
+pub fn remove_manual_server(_server_id: String, _app_handle: tauri::AppHandle) -> Result<(), String> {
+    Err("Manual server removal not supported on this platform".to_string())
+}
+
+/// Unmounts all SMB shares from a host (stub: returns empty).
+#[tauri::command]
+#[specta::specta]
+pub async fn disconnect_network_host(
+    _host_id: String,
+    _host_name: String,
+    _ip_address: Option<String>,
+) -> Result<Vec<String>, String> {
+    Ok(vec![])
+}
+
+/// Lazy-starts network discovery (stub: no-op).
+#[tauri::command]
+#[specta::specta]
+pub fn ensure_network_discovery_started(_app_handle: tauri::AppHandle) {
+    // No-op on platforms without network discovery
+}
+
+/// Live-applies the `network.enabled` toggle (stub: no-op).
+#[tauri::command]
+#[specta::specta]
+pub fn set_network_enabled(_enabled: bool, _app_handle: tauri::AppHandle) {
+    // No-op on platforms without network discovery
+}
+
+// ============================================================================
+// Non-command functions (kept for API compatibility, not called on Linux)
+// ============================================================================
+
+/// Starts network discovery (stub: no-op).
+#[allow(dead_code, reason = "API compatibility with macOS implementation")]
+pub fn start_discovery<R: tauri::Runtime>(_app: tauri::AppHandle<R>) {
+    // No-op on Linux
+}
+
+/// Loads known shares from disk (stub: no-op).
+#[allow(dead_code, reason = "API compatibility with macOS implementation")]
+pub fn load_known_shares<R: tauri::Runtime>(_app: &tauri::AppHandle<R>) {
+    // No-op on Linux
+}

@@ -1,0 +1,127 @@
+# Analytics dashboard
+
+Private SvelteKit dashboard consolidating Cmdr business metrics into a single view, organized by acquisition stage.
+Deployed to Cloudflare Pages at `analdash.getcmdr.com`. Auth via Cloudflare Access (zero-trust, no application code).
+
+## Stack
+
+- **SvelteKit** with `@sveltejs/adapter-cloudflare` (CF Pages deployment)
+- **Tailwind v4**: CSS-first config in `src/app.css`, dark mode only
+- **uPlot**: lightweight canvas-based charts (line + bar)
+- **Server routes**: all API keys stay server-side, proxied via `+server.ts` / `+page.server.ts`
+
+## Key files
+
+| File                               | Purpose                                                         |
+| ---------------------------------- | --------------------------------------------------------------- |
+| `src/app.css`                      | Tailwind v4 theme (dark palette matching getcmdr.com)           |
+| `src/app.d.ts`                     | Platform env type declarations for CF Pages                     |
+| `src/routes/+page.svelte`          | Single-page dashboard with 6 acquisition stage sections         |
+| `src/routes/+page.server.ts`       | Server load: reads `?range=` param, delegates to `fetch-all.ts` |
+| `src/routes/api/report/+server.ts` | Agent-readable plain-text report with all breakdowns            |
+| `src/lib/server/fetch-all.ts`      | Shared data-fetching logic used by both the page and report API |
+| `src/lib/components/Chart.svelte`  | Reusable uPlot chart with ResizeObserver and dark theme         |
+| `src/lib/server/types.ts`          | Shared types: `TimeRange`, `SourceResult`, time window helpers  |
+| `src/lib/server/cache.ts`          | CF Cache API wrapper with in-memory Map fallback for local dev  |
+| `src/lib/server/sources/`          | Data source modules (one per external API)                      |
+| `svelte.config.js`                 | Adapter-cloudflare config                                       |
+| `vitest.config.ts`                 | Vitest config for unit tests                                    |
+
+## Running locally
+
+1. Copy `.env.example` to `.env` and fill in real values. Values containing `$` must use `\$` (Vite's dotenv expands
+   `$VAR` in double-quoted values).
+2. `pnpm install` from the repo root, then `pnpm dev:dashboard`.
+3. Open `http://localhost:4830`.
+
+## Data sources
+
+Each source gets its own module under `src/lib/server/sources/`:
+
+| Module          | Auth                                            | Data                                                                                                                                                                  |
+| --------------- | ----------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `umami.ts`      | JWT (username/password login)                   | Page views, visitors, referrers, countries, download events for veszelovszki.com, getcmdr.com, and getprvw.com                                                        |
+| `cloudflare.ts` | Bearer token (via `LICENSE_SERVER_ADMIN_TOKEN`) | Download counts (by version/arch/country) and true per-day DAU + beats from the heartbeat, fetched from worker endpoints (`/admin/downloads`, `/admin/heartbeat-dau`) |
+| `paddle.ts`     | Bearer token, cursor pagination                 | Completed transactions, subscriptions by status                                                                                                                       |
+| `github.ts`     | Optional Bearer token                           | Release download counts per asset; star history (daily + cumulative) for cmdr and mtp-rs via stargazers API with pagination                                           |
+| `posthog.ts`    | Bearer personal API key                         | Pageview trends via Trends API (EU endpoint)                                                                                                                          |
+| `license.ts`    | Bearer admin token                              | Activation count + active devices from `/admin/stats`                                                                                                                 |
+
+Each module exports a typed fetch function returning `SourceResult<T>` (ok + data, or error string). Results are cached
+via `cache.ts` (5 min TTL for 24h/7d, 1 hour for 30d). The page server calls all sources in parallel.
+
+## Deployment
+
+Auto-deploys to Cloudflare Pages on push to `main` when files in `apps/analytics-dashboard/` change. Workflow:
+`.github/workflows/deploy-dashboard.yml`. Steps: checkout, install deps, build, deploy with wrangler.
+
+**Manual setup required** (not in code):
+
+- Create CF Pages project `cmdr-analytics-dashboard` in the CF dashboard (or `wrangler pages project create`)
+- Add `CLOUDFLARE_API_TOKEN` and `CLOUDFLARE_ACCOUNT_ID` to GitHub repo secrets (for wrangler deploy)
+- Set all env vars below as CF Pages secrets (via `wrangler pages secret put` or CF dashboard). Remember to add
+  `UMAMI_PRVW_WEBSITE_ID` when deploying.
+- Configure custom domain `analdash.getcmdr.com` in CF Pages settings
+- Set up Cloudflare Access policy for `analdash.getcmdr.com` in the CF dashboard
+
+## Env vars
+
+All set as CF Pages secrets, never in code.
+
+| Variable                     | Notes                                                                        |
+| ---------------------------- | ---------------------------------------------------------------------------- |
+| `UMAMI_API_URL`              | `https://anal.veszelovszki.com`                                              |
+| `UMAMI_USERNAME`             | Existing Umami credentials                                                   |
+| `UMAMI_PASSWORD`             | Existing Umami credentials                                                   |
+| `UMAMI_WEBSITE_ID`           | getcmdr.com website ID                                                       |
+| `UMAMI_BLOG_WEBSITE_ID`      | veszelovszki.com website ID (env var name kept for CF secrets compatibility) |
+| `UMAMI_PRVW_WEBSITE_ID`      | getprvw.com website ID                                                       |
+| `PADDLE_API_KEY_LIVE`        | Live API key (not sandbox)                                                   |
+| `POSTHOG_API_KEY`            | Personal `phx_...` key (not the public `phc_...` project key)                |
+| `POSTHOG_PROJECT_ID`         | `136072`                                                                     |
+| `POSTHOG_API_URL`            | `https://eu.posthog.com` (must be EU)                                        |
+| `GITHUB_TOKEN`               | Optional, avoids rate limits on public repo API                              |
+| `LICENSE_SERVER_ADMIN_TOKEN` | Dedicated admin secret, also set on the API server                           |
+
+## Key decisions
+
+**Decision**: Metrics are organized by acquisition stage, not as a cohort funnel. **Why**: Tracking is cookieless and
+anonymous, so there's no way to follow an individual from blog visit to download to payment. The stages show independent
+aggregate numbers. A true funnel would require cross-site user identity tracking and a cookie banner.
+
+**Decision**: Dark mode only. **Why**: Internal tool, always viewed on a laptop. Saves effort.
+
+**Decision**: Consistent color coding across the dashboard. **Why**: Visual clarity when scanning metrics.
+
+- **Gold (`#ffc206`)**: getcmdr.com / vdavid/cmdr (the primary product)
+- **Purple (`#a78bfa`)**: vdavid/mtp-rs (the library repo)
+- **Autumn green (`#8faa3b`)**: veszelovszki.com (David's personal site)
+- **Cyan (`#22d3ee`)**: getprvw.com (Prvw product site)
+
+These colors are used in metric dots, chart strokes, and chart fills. Keep them consistent when adding new UI.
+
+**Decision**: Single page, not multi-page. **Why**: Only six sections. Scroll is simpler than navigation.
+
+**Decision**: uPlot for charts. **Why**: ~45 KB, fast canvas rendering, simple API. No wrapper needed.
+
+**Decision**: Local dev reads env vars via SvelteKit's `$env/dynamic/private` when `platform?.env` is undefined.
+**Why**: CF Pages `platform.env` only exists in deployed environments. SvelteKit's env module properly loads `.env`
+files with escaping support. Copy `.env.example` to `.env` and fill in real values.
+
+**Decision**: The "Active use" section's daily-active count comes from the heartbeat (`/admin/heartbeat-dau`,
+`COUNT(DISTINCT anal_id)` per day), not from update checks. **Why**: the old "Update checks (approximate active users)"
+metric summed per-day active counts across the whole window, multiplying a ~10/day figure into a wildly inflated total
+(~217). The heartbeat gives a true per-day distinct-install count, charted gold over the range, with `beats/day` as an
+engagement signal. The `/admin/active-users` endpoint and its cron still run (other tooling may use them); the dashboard
+just no longer displays the inflated number. The chart starts empty at release and fills as beta testers update.
+
+**Decision**: PostHog uses the HogQL query API (`/api/projects/{id}/query/`), not the legacy Trends API
+(`/insights/trend/`). **Why**: The Trends API returns "Legacy insight endpoints are not available" for newer accounts.
+
+**Decision**: Umami metrics use `type=path` (not `type=url`). **Why**: Umami's API changed the type name. `url` and
+`page` return 400, but `path`, `referrer`, `event`, and `country` work.
+
+## Gotchas
+
+**Gotcha**: `caches.default` and `caches.open()` are not available in `wrangler pages dev` local development. **Why**:
+CF Workers Cache API isn't emulated locally. Use a simple in-memory Map as fallback.

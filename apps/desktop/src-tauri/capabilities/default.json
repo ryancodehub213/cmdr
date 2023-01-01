@@ -1,0 +1,61 @@
+{
+    "$schema": "../gen/schemas/desktop-schema.json",
+    "identifier": "default",
+    "description": "Capability for the main window",
+    "windows": [
+        "main"
+    ],
+    "permissions": [
+        "core:default",
+        "core:window:allow-start-dragging",
+        "core:window:allow-close",
+        "core:window:allow-theme",
+        "core:window:allow-set-effects",
+        "core:webview:allow-webview-close",
+        "core:webview:allow-create-webview-window",
+        "core:app:allow-set-app-theme",
+        "core:event:default",
+        "opener:default",
+        {
+            "identifier": "opener:allow-open-path",
+            "allow": [
+                {
+                    "path": "**/*"
+                },
+                {
+                    "path": "**/.*"
+                }
+            ]
+        },
+        "store:default",
+        "clipboard-manager:default",
+        "mcp-bridge:default",
+        {
+            "identifier": "fs:allow-write-file",
+            "allow": [
+                {
+                    "path": "$TEMP/drag-icon.png"
+                },
+                {
+                    "path": "$TEMP/drag-image.png"
+                }
+            ]
+        },
+        {
+            "identifier": "fs:allow-remove",
+            "allow": [
+                {
+                    "path": "$TEMP/drag-icon.png"
+                },
+                {
+                    "path": "$TEMP/drag-image.png"
+                }
+            ]
+        },
+        "updater:default",
+        "process:allow-restart",
+        "dialog:allow-ask",
+        "notification:default",
+        "global-shortcut:default"
+    ]
+}

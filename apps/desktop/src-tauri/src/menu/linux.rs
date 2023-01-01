@@ -1,0 +1,467 @@
+use std::collections::HashMap;
+
+use tauri::{
+    AppHandle, Runtime,
+    menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu},
+};
+
+use super::menu_items::{
+    brief_view_label, build_sort_submenu, build_zoom_submenu, copy_path_accelerator, full_view_label, register_item,
+    show_in_file_manager_accelerator, show_in_file_manager_label,
+};
+use super::{
+    ABOUT_ID, CHECK_FOR_UPDATES_ID, CLOSE_OTHER_TABS_ID, CLOSE_TAB_ID, COMMAND_PALETTE_ID, COPY_FILENAME_ID,
+    COPY_PATH_ID, DESELECT_ALL_ID, DESELECT_FILES_ID, EDIT_COPY_ID, EDIT_CUT_ID, EDIT_ID, EDIT_PASTE_ID,
+    EDIT_PASTE_MOVE_ID, ENTER_LICENSE_KEY_ID, FILE_COPY_ID, FILE_DELETE_ID, FILE_DELETE_PERMANENTLY_ID, FILE_MOVE_ID,
+    FILE_NEW_FOLDER_ID, FILE_VIEW_ID, GET_INFO_ID, GO_BACK_ID, GO_FORWARD_ID, GO_LATEST_DOWNLOAD_ID, GO_PARENT_ID,
+    GO_TO_PATH_ID, HELP_SEND_ERROR_REPORT_ID, MenuItems, NEW_TAB_ID, NEXT_TAB_ID, OPEN_ID, PIN_TAB_MENU_ID,
+    PREV_TAB_ID, QUICK_LOOK_ID, RENAME_ID, REOPEN_CLOSED_TAB_ID, SEARCH_FILES_ID, SELECT_ALL_ID, SELECT_FILES_ID,
+    SETTINGS_ID, SHOW_HIDDEN_FILES_ID, SHOW_IN_FINDER_ID, SORT_BY_EXTENSION_ID, SORT_BY_MODIFIED_ID, SORT_BY_NAME_ID,
+    SORT_BY_SIZE_ID, SWAP_PANES_ID, SWITCH_PANE_ID, VIEW_MODE_BRIEF_LEFT_ID, VIEW_MODE_BRIEF_RIGHT_ID,
+    VIEW_MODE_FULL_LEFT_ID, VIEW_MODE_FULL_RIGHT_ID, ViewMode,
+};
+
+/// Linux menu: builds all menus from scratch, matching the macOS menu structure.
+/// Differences from macOS:
+/// - No cmdr app menu (Settings and license go under Edit, About under Help)
+/// - "Show in file manager" instead of "Show in Finder"
+/// - Function-key accelerators (F2-F8, Shift+F8) omitted: GTK intercepts them before the webview,
+///   and is_focused() fails on Linux, so JS dispatch handles these
+/// - Tab and Space accelerators omitted (GTK accessibility conflicts)
+/// - Placeholder `&` mnemonics (first letter): final mnemonic pass is Milestone 7
+pub(crate) fn build_menu_linux<R: Runtime>(
+    app: &AppHandle<R>,
+    show_hidden_files: bool,
+    view_mode: ViewMode,
+    has_existing_license: bool,
+) -> tauri::Result<MenuItems<R>> {
+    let menu = Menu::new(app)?;
+
+    // --- File menu ---
+    let open_item = MenuItem::with_id(app, OPEN_ID, "&Open", true, None::<&str>)?;
+    let file_view_item = MenuItem::with_id(app, FILE_VIEW_ID, "&View", true, None::<&str>)?;
+    let edit_item = MenuItem::with_id(app, EDIT_ID, "Edit in &editor", true, None::<&str>)?;
+    let file_copy_item = MenuItem::with_id(app, FILE_COPY_ID, "&Copy...", true, None::<&str>)?;
+    let file_move_item = MenuItem::with_id(app, FILE_MOVE_ID, "&Move...", true, None::<&str>)?;
+    let file_new_folder_item = MenuItem::with_id(app, FILE_NEW_FOLDER_ID, "&New folder", true, None::<&str>)?;
+    let file_delete_item = MenuItem::with_id(app, FILE_DELETE_ID, "&Delete", true, None::<&str>)?;
+    let file_delete_permanently_item = MenuItem::with_id(
+        app,
+        FILE_DELETE_PERMANENTLY_ID,
+        "Delete &permanently",
+        true,
+        None::<&str>,
+    )?;
+    let rename_item = MenuItem::with_id(app, RENAME_ID, "Re&name", true, None::<&str>)?;
+    let show_in_fm_item = MenuItem::with_id(
+        app,
+        SHOW_IN_FINDER_ID,
+        show_in_file_manager_label(),
+        true,
+        Some(show_in_file_manager_accelerator()),
+    )?;
+    let get_info_item = MenuItem::with_id(app, GET_INFO_ID, "Get &info", true, Some("Cmd+I"))?;
+    let quick_look_item = MenuItem::with_id(app, QUICK_LOOK_ID, "&Quick look", true, None::<&str>)?;
+
+    let file_menu = Submenu::with_items(
+        app,
+        "&File",
+        true,
+        &[
+            &open_item,
+            &file_view_item,
+            &edit_item,
+            &PredefinedMenuItem::separator(app)?,
+            &file_copy_item,
+            &file_move_item,
+            &file_new_folder_item,
+            &file_delete_item,
+            &file_delete_permanently_item,
+            &PredefinedMenuItem::separator(app)?,
+            &rename_item,
+            &PredefinedMenuItem::separator(app)?,
+            &show_in_fm_item,
+            &get_info_item,
+            &quick_look_item,
+        ],
+    )?;
+    menu.append(&file_menu)?;
+
+    // --- Edit menu ---
+    let edit_cut_item = MenuItem::with_id(app, EDIT_CUT_ID, "Cu&t", true, Some("Ctrl+X"))?;
+    let edit_copy_item = MenuItem::with_id(app, EDIT_COPY_ID, "&Copy", true, Some("Ctrl+C"))?;
+    let edit_paste_item = MenuItem::with_id(app, EDIT_PASTE_ID, "&Paste", true, Some("Ctrl+V"))?;
+    let edit_paste_move_item = MenuItem::with_id(app, EDIT_PASTE_MOVE_ID, "&Move here", true, Some("Ctrl+Alt+V"))?;
+    let copy_path_item = MenuItem::with_id(app, COPY_PATH_ID, "Cop&y path", true, Some(copy_path_accelerator()))?;
+    let copy_filename_item = MenuItem::with_id(app, COPY_FILENAME_ID, "Copy file&name", true, None::<&str>)?;
+    let search_files_item = MenuItem::with_id(app, SEARCH_FILES_ID, "&Search files", true, Some("Cmd+F"))?;
+    let settings_item = MenuItem::with_id(app, SETTINGS_ID, "&Settings...", true, Some("Cmd+,"))?;
+    let license_label = if has_existing_license {
+        "See &license details..."
+    } else {
+        "Enter &license key..."
+    };
+    let license_item = MenuItem::with_id(app, ENTER_LICENSE_KEY_ID, license_label, true, None::<&str>)?;
+    let check_for_updates_item = MenuItem::with_id(
+        app,
+        CHECK_FOR_UPDATES_ID,
+        "Check for &updates\u{2026}",
+        true,
+        None::<&str>,
+    )?;
+
+    let edit_menu = Submenu::with_items(
+        app,
+        "&Edit",
+        true,
+        &[
+            &edit_cut_item,
+            &edit_copy_item,
+            &edit_paste_item,
+            &edit_paste_move_item,
+            &PredefinedMenuItem::separator(app)?,
+            &copy_path_item,
+            &copy_filename_item,
+            &PredefinedMenuItem::separator(app)?,
+            &search_files_item,
+            &PredefinedMenuItem::separator(app)?,
+            &settings_item,
+            &license_item,
+            &check_for_updates_item,
+        ],
+    )?;
+    menu.append(&edit_menu)?;
+
+    // --- Select menu ---
+    // Lives between Edit and View, matching the macOS layout. Holds the four selection
+    // commands. The two `…` dialog openers carry no accelerator: the keystroke binding
+    // (bare `+` / `-`) lives in FilePane's keydown handler.
+    let select_all_item = MenuItem::with_id(app, SELECT_ALL_ID, "Select &all", true, Some("Cmd+A"))?;
+    let deselect_all_item = MenuItem::with_id(app, DESELECT_ALL_ID, "D&eselect all", true, Some("Cmd+Shift+A"))?;
+    let select_files_item = MenuItem::with_id(app, SELECT_FILES_ID, "Select &files\u{2026}", true, None::<&str>)?;
+    let deselect_files_item = MenuItem::with_id(app, DESELECT_FILES_ID, "Dese&lect files\u{2026}", true, None::<&str>)?;
+
+    let select_menu = Submenu::with_items(
+        app,
+        "&Select",
+        true,
+        &[
+            &select_all_item,
+            &deselect_all_item,
+            &PredefinedMenuItem::separator(app)?,
+            &select_files_item,
+            &deselect_files_item,
+        ],
+    )?;
+    menu.append(&select_menu)?;
+
+    // --- View menu ---
+    // View > Left pane > {Full, Brief} and View > Right pane > {Full, Brief}.
+    // Both pairs always exist; only the active pane's pair carries the keyboard
+    // accelerator, and it "follows" focus on Tab via `rebuild_view_mode_items`.
+    // Initial build: left is the default active pane, both modes default to Brief.
+    let view_mode_full_left_item = CheckMenuItem::with_id(
+        app,
+        VIEW_MODE_FULL_LEFT_ID,
+        full_view_label(),
+        true,
+        view_mode == ViewMode::Full,
+        Some("Cmd+1"),
+    )?;
+    let view_mode_brief_left_item = CheckMenuItem::with_id(
+        app,
+        VIEW_MODE_BRIEF_LEFT_ID,
+        brief_view_label(),
+        true,
+        view_mode == ViewMode::Brief,
+        Some("Cmd+2"),
+    )?;
+    let view_mode_full_right_item = CheckMenuItem::with_id(
+        app,
+        VIEW_MODE_FULL_RIGHT_ID,
+        full_view_label(),
+        true,
+        false,
+        None::<&str>,
+    )?;
+    let view_mode_brief_right_item = CheckMenuItem::with_id(
+        app,
+        VIEW_MODE_BRIEF_RIGHT_ID,
+        brief_view_label(),
+        true,
+        true,
+        None::<&str>,
+    )?;
+
+    let view_left_pane_submenu = Submenu::with_items(
+        app,
+        "&Left pane",
+        true,
+        &[&view_mode_full_left_item, &view_mode_brief_left_item],
+    )?;
+    let view_right_pane_submenu = Submenu::with_items(
+        app,
+        "&Right pane",
+        true,
+        &[&view_mode_full_right_item, &view_mode_brief_right_item],
+    )?;
+
+    let show_hidden_item = CheckMenuItem::with_id(
+        app,
+        SHOW_HIDDEN_FILES_ID,
+        "Show &hidden files",
+        true,
+        show_hidden_files,
+        Some("Cmd+Shift+."),
+    )?;
+    // GTK intercepts F-row keys at the toolkit level, but Cmd+digit chords (which
+    // map to Ctrl+digit on Linux) come through fine. ⌘F3-⌘F6 alts go through JS
+    // dispatch only on Linux.
+    let sort_items = build_sort_submenu(
+        app,
+        "&Sort by",
+        Some("Cmd+3"),
+        Some("Cmd+4"),
+        Some("Cmd+5"),
+        Some("Cmd+6"),
+    )?;
+    let sort_submenu = sort_items.submenu.clone();
+    // GTK intercepts Cmd+Plus / Cmd+Minus at the toolkit level, so we don't
+    // register them as native accelerators on Linux. The keyboard shortcuts
+    // still work via the JS centralized dispatch path.
+    let zoom_submenu = build_zoom_submenu(app, Some("Cmd+0"), None, None)?;
+    let switch_pane_item = MenuItem::with_id(app, SWITCH_PANE_ID, "S&witch pane", true, None::<&str>)?;
+    let swap_panes_item = MenuItem::with_id(app, SWAP_PANES_ID, "Swa&p panes", true, Some("Cmd+U"))?;
+    let command_palette_item = MenuItem::with_id(
+        app,
+        COMMAND_PALETTE_ID,
+        "&Command palette...",
+        true,
+        Some("Cmd+Shift+P"),
+    )?;
+
+    let view_submenu = Submenu::with_items(
+        app,
+        "&View",
+        true,
+        &[
+            &view_left_pane_submenu,
+            &view_right_pane_submenu,
+            &PredefinedMenuItem::separator(app)?,
+            &show_hidden_item,
+            &sort_submenu,
+            &zoom_submenu,
+            &PredefinedMenuItem::separator(app)?,
+            &switch_pane_item,
+            &swap_panes_item,
+            &PredefinedMenuItem::separator(app)?,
+            &command_palette_item,
+        ],
+    )?;
+    menu.append(&view_submenu)?;
+
+    // --- Go menu ---
+    // Mnemonics: B/F/P claim Back/Forward/Parent, so the two new items take `t` and `l`.
+    let go_back_item = MenuItem::with_id(app, GO_BACK_ID, "&Back", true, Some("Cmd+["))?;
+    let go_forward_item = MenuItem::with_id(app, GO_FORWARD_ID, "&Forward", true, Some("Cmd+]"))?;
+    let go_parent_item = MenuItem::with_id(app, GO_PARENT_ID, "&Parent folder", true, Some("Cmd+Up"))?;
+    let go_to_path_item = MenuItem::with_id(app, GO_TO_PATH_ID, "Go &to path\u{2026}", true, Some("Cmd+G"))?;
+    let go_latest_download_item = MenuItem::with_id(
+        app,
+        GO_LATEST_DOWNLOAD_ID,
+        "Go to &latest download",
+        true,
+        Some("Cmd+J"),
+    )?;
+
+    let go_menu = Submenu::with_items(
+        app,
+        "&Go",
+        true,
+        &[
+            &go_back_item,
+            &go_forward_item,
+            &PredefinedMenuItem::separator(app)?,
+            &go_parent_item,
+            &PredefinedMenuItem::separator(app)?,
+            &go_to_path_item,
+            &go_latest_download_item,
+        ],
+    )?;
+    menu.append(&go_menu)?;
+
+    // --- Tab menu ---
+    let new_tab_item = MenuItem::with_id(app, NEW_TAB_ID, "&New tab", true, Some("Cmd+T"))?;
+    let close_tab_item = MenuItem::with_id(app, CLOSE_TAB_ID, "&Close tab", true, Some("Cmd+W"))?;
+    // Disabled initially; frontend enables it after the first close.
+    let reopen_closed_tab_item = MenuItem::with_id(
+        app,
+        REOPEN_CLOSED_TAB_ID,
+        "&Reopen closed tab",
+        false,
+        Some("Cmd+Shift+T"),
+    )?;
+    let next_tab_item = MenuItem::with_id(app, NEXT_TAB_ID, "Ne&xt tab", true, Some("Ctrl+Tab"))?;
+    let prev_tab_item = MenuItem::with_id(app, PREV_TAB_ID, "&Previous tab", true, Some("Ctrl+Shift+Tab"))?;
+    let pin_tab_item = MenuItem::with_id(app, PIN_TAB_MENU_ID, "P&in tab", true, None::<&str>)?;
+    let close_other_tabs_item = MenuItem::with_id(app, CLOSE_OTHER_TABS_ID, "Close &other tabs", true, None::<&str>)?;
+
+    let tab_menu = Submenu::with_items(
+        app,
+        "&Tab",
+        true,
+        &[
+            &new_tab_item,
+            &close_tab_item,
+            &reopen_closed_tab_item,
+            &PredefinedMenuItem::separator(app)?,
+            &next_tab_item,
+            &prev_tab_item,
+            &PredefinedMenuItem::separator(app)?,
+            &pin_tab_item,
+            &close_other_tabs_item,
+        ],
+    )?;
+    menu.append(&tab_menu)?;
+
+    // --- Help menu ---
+    let about_item = MenuItem::with_id(app, ABOUT_ID, "&About cmdr", true, None::<&str>)?;
+    let send_error_report_item = MenuItem::with_id(
+        app,
+        HELP_SEND_ERROR_REPORT_ID,
+        "&Send error report\u{2026}",
+        true,
+        None::<&str>,
+    )?;
+    let help_menu = Submenu::with_items(
+        app,
+        "&Help",
+        true,
+        &[
+            &about_item,
+            &PredefinedMenuItem::separator(app)?,
+            &send_error_report_item,
+        ],
+    )?;
+    menu.append(&help_menu)?;
+
+    // --- Populate items HashMap for accelerator updates ---
+    let mut items = HashMap::new();
+
+    // File menu positions: open(0), view(1), edit(2), sep(3), copy(4), move(5),
+    // new_folder(6), delete(7), delete_perm(8), sep(9), rename(10), sep(11),
+    // show_in_fm(12), get_info(13), quick_look(14)
+    register_item(&mut items, OPEN_ID, &open_item, &file_menu, 0);
+    register_item(&mut items, FILE_VIEW_ID, &file_view_item, &file_menu, 1);
+    register_item(&mut items, EDIT_ID, &edit_item, &file_menu, 2);
+    register_item(&mut items, FILE_COPY_ID, &file_copy_item, &file_menu, 4);
+    register_item(&mut items, FILE_MOVE_ID, &file_move_item, &file_menu, 5);
+    register_item(&mut items, FILE_NEW_FOLDER_ID, &file_new_folder_item, &file_menu, 6);
+    register_item(&mut items, FILE_DELETE_ID, &file_delete_item, &file_menu, 7);
+    register_item(
+        &mut items,
+        FILE_DELETE_PERMANENTLY_ID,
+        &file_delete_permanently_item,
+        &file_menu,
+        8,
+    );
+    register_item(&mut items, RENAME_ID, &rename_item, &file_menu, 10);
+    register_item(&mut items, SHOW_IN_FINDER_ID, &show_in_fm_item, &file_menu, 12);
+    register_item(&mut items, GET_INFO_ID, &get_info_item, &file_menu, 13);
+    register_item(&mut items, QUICK_LOOK_ID, &quick_look_item, &file_menu, 14);
+
+    // Edit menu positions: cut(0), copy(1), paste(2), move_here(3), sep(4),
+    // copy_path(5), copy_filename(6), sep(7), search_files(8), sep(9), settings(10),
+    // license(11), check_for_updates(12)
+    register_item(&mut items, EDIT_CUT_ID, &edit_cut_item, &edit_menu, 0);
+    register_item(&mut items, EDIT_COPY_ID, &edit_copy_item, &edit_menu, 1);
+    register_item(&mut items, EDIT_PASTE_ID, &edit_paste_item, &edit_menu, 2);
+    register_item(&mut items, EDIT_PASTE_MOVE_ID, &edit_paste_move_item, &edit_menu, 3);
+    register_item(&mut items, COPY_PATH_ID, &copy_path_item, &edit_menu, 5);
+    register_item(&mut items, COPY_FILENAME_ID, &copy_filename_item, &edit_menu, 6);
+    register_item(&mut items, SEARCH_FILES_ID, &search_files_item, &edit_menu, 8);
+    register_item(&mut items, SETTINGS_ID, &settings_item, &edit_menu, 10);
+    register_item(
+        &mut items,
+        CHECK_FOR_UPDATES_ID,
+        &check_for_updates_item,
+        &edit_menu,
+        12,
+    );
+
+    // Select menu positions: select_all(0), deselect_all(1), sep(2), select_files(3),
+    // deselect_files(4). The two dialog openers carry no accelerator; bare `+` / `-` are
+    // bound in FilePane's keydown handler. The items are still registered so a future
+    // user-customized shortcut could flow into the menu via the generic update path.
+    register_item(&mut items, SELECT_ALL_ID, &select_all_item, &select_menu, 0);
+    register_item(&mut items, DESELECT_ALL_ID, &deselect_all_item, &select_menu, 1);
+    register_item(&mut items, SELECT_FILES_ID, &select_files_item, &select_menu, 3);
+    register_item(&mut items, DESELECT_FILES_ID, &deselect_files_item, &select_menu, 4);
+
+    // View menu positions: left_pane_submenu(0), right_pane_submenu(1), sep(2), hidden(3),
+    // sort(4), zoom(5), sep(6), switch(7), swap(8), sep(9), palette(10)
+    register_item(&mut items, SWITCH_PANE_ID, &switch_pane_item, &view_submenu, 7);
+    register_item(&mut items, SWAP_PANES_ID, &swap_panes_item, &view_submenu, 8);
+    register_item(&mut items, COMMAND_PALETTE_ID, &command_palette_item, &view_submenu, 10);
+
+    // Sort by submenu positions: name(0), extension(1), modified(2), size(3), created(4),
+    // sep(5), ascending(6), descending(7).
+    register_item(&mut items, SORT_BY_NAME_ID, &sort_items.by_name, &sort_submenu, 0);
+    register_item(
+        &mut items,
+        SORT_BY_EXTENSION_ID,
+        &sort_items.by_extension,
+        &sort_submenu,
+        1,
+    );
+    register_item(
+        &mut items,
+        SORT_BY_MODIFIED_ID,
+        &sort_items.by_modified,
+        &sort_submenu,
+        2,
+    );
+    register_item(&mut items, SORT_BY_SIZE_ID, &sort_items.by_size, &sort_submenu, 3);
+
+    // Go menu positions: back(0), forward(1), sep(2), parent(3), sep(4), go_to_path(5),
+    // go_latest_download(6)
+    register_item(&mut items, GO_BACK_ID, &go_back_item, &go_menu, 0);
+    register_item(&mut items, GO_FORWARD_ID, &go_forward_item, &go_menu, 1);
+    register_item(&mut items, GO_PARENT_ID, &go_parent_item, &go_menu, 3);
+    register_item(&mut items, GO_TO_PATH_ID, &go_to_path_item, &go_menu, 5);
+    register_item(&mut items, GO_LATEST_DOWNLOAD_ID, &go_latest_download_item, &go_menu, 6);
+
+    // Tab menu positions: new(0), close(1), reopen(2), sep(3), next(4), prev(5), sep(6), pin(7),
+    // close_others(8)
+    register_item(&mut items, NEW_TAB_ID, &new_tab_item, &tab_menu, 0);
+    register_item(&mut items, CLOSE_TAB_ID, &close_tab_item, &tab_menu, 1);
+    register_item(&mut items, REOPEN_CLOSED_TAB_ID, &reopen_closed_tab_item, &tab_menu, 2);
+    register_item(&mut items, NEXT_TAB_ID, &next_tab_item, &tab_menu, 4);
+    register_item(&mut items, PREV_TAB_ID, &prev_tab_item, &tab_menu, 5);
+    register_item(&mut items, CLOSE_OTHER_TABS_ID, &close_other_tabs_item, &tab_menu, 8);
+
+    // Help menu: about(0), separator(1), send_error_report(2)
+    register_item(&mut items, ABOUT_ID, &about_item, &help_menu, 0);
+    register_item(
+        &mut items,
+        HELP_SEND_ERROR_REPORT_ID,
+        &send_error_report_item,
+        &help_menu,
+        2,
+    );
+
+    Ok(MenuItems {
+        menu,
+        show_hidden_files: show_hidden_item,
+        view_mode_full_left: view_mode_full_left_item,
+        view_mode_brief_left: view_mode_brief_left_item,
+        view_mode_full_right: view_mode_full_right_item,
+        view_mode_brief_right: view_mode_brief_right_item,
+        view_left_pane_submenu,
+        view_right_pane_submenu,
+        pin_tab: pin_tab_item,
+        reopen_closed_tab: reopen_closed_tab_item,
+        items,
+        sort_submenu,
+    })
+}

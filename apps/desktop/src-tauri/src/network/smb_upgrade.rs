@@ -1,0 +1,679 @@
+//! SMB upgrade helpers: establish direct smb2 connections for OS-mounted SMB volumes.
+//!
+//! Shared across three upgrade paths:
+//! 1. **Startup** (`file_system::upgrade_existing_smb_mounts`): scans existing mounts
+//! 2. **Mount-time** (`volumes::watcher::try_upgrade_smb_mount`): FSEvents detects new mount
+//! 3. **Manual** (`commands::network::upgrade_to_smb_volume`): user clicks "Connect directly"
+
+use crate::network::get_discovered_hosts;
+
+/// Derives the SMB volume ID from `statfs(mount_path)` (macOS) or
+/// `/proc/mounts` (Linux). Returns `None` if the path isn't an SMB mount.
+///
+/// Used so the mount-time `register_smb_volume` derives the same canonical ID
+/// as the OS-event watcher (which only has the mount path to work with). The
+/// caller passed `server` may be an mDNS service name or display string that
+/// statfs would normalize to an IP, so deriving from statfs is what makes the
+/// two sites agree.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn volume_id_from_statfs(mount_path: &str) -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let info = crate::volumes::get_smb_mount_info(mount_path)?;
+    #[cfg(target_os = "linux")]
+    let info = crate::volumes_linux::get_smb_mount_info(mount_path)?;
+    Some(crate::file_system::volume::smb_volume_id(
+        &info.server,
+        info.port,
+        &info.share,
+    ))
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn volume_id_from_statfs(_mount_path: &str) -> Option<String> {
+    None
+}
+
+/// Result of an SMB volume upgrade attempt.
+#[derive(serde::Serialize, specta::Type)]
+#[serde(tag = "status", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum UpgradeResult {
+    /// Upgrade succeeded: volume now uses direct smb2.
+    Success,
+    /// Credentials needed: frontend should show login form.
+    CredentialsNeeded {
+        server: String,
+        share: String,
+        port: u16,
+        /// Friendly display name for the server (mDNS hostname or IP).
+        display_name: String,
+        /// Username hint from stored credentials or the OS mount.
+        username_hint: Option<String>,
+        /// Optional message explaining why credentials are needed.
+        message: Option<String>,
+    },
+    /// Non-auth error (DNS, network, unreachable).
+    NetworkError { message: String },
+}
+
+/// Internal error type for upgrade attempts, distinguishing auth from network failures.
+pub(crate) enum UpgradeError {
+    Auth,
+    Network(String),
+}
+
+/// Register `new_volume` under `volume_id`, calling `on_unmount` on any
+/// predecessor first. Without the explicit cleanup, a re-register (every
+/// `NSWorkspaceDidMountNotification`, or a manual "Connect directly" after
+/// an unmount+remount cycle) would still eventually tear the old volume's
+/// watcher down via `Arc` drop → `Mutex<Option<Sender>>` drop → watcher
+/// `cancel_rx` resolves to `Err`. What this helper adds:
+///
+/// 1. **Deterministic timing**: the watcher exits within one `select!` tick
+///    rather than "whenever the last `Arc` drops."
+/// 2. **`unmounted` flag**: any in-flight `do_attempt_reconnect` on the
+///    displaced volume bails before installing a session into a volume
+///    that's no longer in the manager.
+///
+/// `SmbVolume::on_unmount` uses `blocking_write()` / `blocking_lock()`
+/// (designed for the sync FSEvents thread), which panics inside a tokio
+/// runtime. `spawn_blocking` moves the call to a blocking-thread-pool
+/// thread so the lock acquisition is legal. Awaited so the cleanup
+/// completes before `register` swaps the new volume in.
+async fn register_replacing_predecessor(
+    volume_id: &str,
+    new_volume: std::sync::Arc<dyn crate::file_system::volume::Volume>,
+) {
+    let manager = crate::file_system::get_volume_manager();
+    if let Some(prev) = manager.get(volume_id) {
+        log::debug!("Replacing existing volume at id={volume_id}; calling on_unmount on the predecessor");
+        let _ = tokio::task::spawn_blocking(move || prev.on_unmount()).await;
+    }
+    manager.register(volume_id, new_volume);
+
+    // Tell the frontend the volume's connection state changed (os_mount → direct).
+    // The auto-upgrade paths often coincide with an FSEvents mount event that triggers
+    // a broadcast anyway, but the after-sign-in and already-mounted paths have no
+    // mount event at all: without this, the picker keeps the stale os_mount dot.
+    crate::volume_broadcast::emit_volumes_changed();
+}
+
+/// Tries to establish a direct smb2 connection and register as `SmbVolume`.
+///
+/// Best-effort: logs a warning and returns quietly on failure. The FSEvents
+/// watcher will register a `LocalPosixVolume` as fallback.
+pub(crate) async fn register_smb_volume(
+    server: &str,
+    share: &str,
+    mount_path: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+    port: u16,
+) {
+    use crate::file_system::volume::smb::connect_smb_volume;
+    use std::sync::Arc;
+
+    // Resolve mDNS service names (like "Naspolya._smb._tcp.local") to an IP
+    let resolved_server = resolve_server_address(server);
+
+    log::debug!(
+        "Establishing smb2 connection for SmbVolume: {}:{}/{}",
+        resolved_server,
+        port,
+        share
+    );
+
+    // Derive the volume ID before connect so SmbVolume's internal ID, the
+    // ID we pass to `connect_smb_volume`, and the ID the OS-event watcher
+    // computes via `volume_id_for_mount` all agree. Statfs is the canonical
+    // source — `server` as passed in may be an mDNS service name or display
+    // string that wouldn't match what the watcher later sees.
+    let volume_id = volume_id_from_statfs(mount_path)
+        .unwrap_or_else(|| crate::file_system::volume::smb_volume_id(server, port, share));
+
+    let params =
+        crate::file_system::volume::smb::SmbConnectionParams::new(&resolved_server, share, port, username, password);
+    match connect_smb_volume(share, mount_path, &volume_id, params).await {
+        Ok(volume) => {
+            // Overwrite-with-cleanup so SmbVolume always wins over any
+            // LocalPosixVolume the watcher may have registered in the race
+            // window, and any prior SmbVolume gets its watcher + smb2 session
+            // torn down before we replace it.
+            register_replacing_predecessor(&volume_id, Arc::new(volume)).await;
+            log::info!("Registered SmbVolume for {} (id={})", mount_path, volume_id);
+        }
+        Err(e) => {
+            log::warn!(
+                "Failed to establish smb2 connection for {}/{}: {}. \
+                 Falling back to LocalPosixVolume via OS mount.",
+                server,
+                share,
+                e
+            );
+        }
+    }
+}
+
+/// Resolve the mount's hostname (with mDNS wait), look up stored Keychain
+/// credentials, and register the OS-mounted SMB share as a direct smb2 volume.
+///
+/// Single entry point for the two fire-and-forget auto-upgrade paths — startup
+/// (`file_system::upgrade_existing_smb_mounts`) and mount-time
+/// (`volumes::watcher::try_upgrade_smb_mount`). They were byte-for-byte
+/// identical except the startup copy used the one-shot `resolve_ip_to_hostname`,
+/// so it looked up creds by LAN IP and missed hostname-keyed creds → guest →
+/// `STATUS_LOGON_FAILURE`. Keeping both callers here means the resolver choice
+/// can't drift between them again. (The manual "Connect directly" path uses
+/// `try_smb_upgrade` instead, because it surfaces `CredentialsNeeded` to prompt.)
+///
+/// Uses `resolve_ip_to_hostname_with_wait` (polls the mDNS host cache up to
+/// 1500 ms), not the one-shot resolver: macOS auto-remounts give us the LAN IP
+/// via statfs, but stored creds are keyed by the mDNS hostname (e.g.
+/// `smb://naspolya/share`). A no-wait lookup races mDNS and misses. Fails open —
+/// if mDNS never warms, the IP-keyed lookup still runs, then guest.
+pub(crate) async fn resolve_and_register_smb_volume(server: &str, share: &str, mount_path: &str, port: u16) {
+    let hostname = resolve_ip_to_hostname_with_wait(server, std::time::Duration::from_millis(1500)).await;
+    let creds = get_keychain_password(server, hostname.as_deref(), share).await;
+    let (username, password) = match &creds {
+        Some((u, p)) => (Some(u.as_str()), Some(p.as_str())),
+        None => (None, None),
+    };
+    register_smb_volume(server, share, mount_path, username, password, port).await;
+}
+
+/// Attempts the smb2 connection and registers the volume. Returns `Ok(())` on success.
+pub(crate) async fn try_smb_upgrade(
+    server: &str,
+    share: &str,
+    mount_path: &str,
+    username: Option<&str>,
+    password: Option<&str>,
+    port: u16,
+    volume_id: &str,
+) -> Result<(), UpgradeError> {
+    use crate::file_system::volume::smb::connect_smb_volume;
+    use crate::network::smb_util::is_auth_error;
+    use std::sync::Arc;
+
+    // Resolve mDNS service names to connectable addresses
+    let resolved_server = resolve_server_address(server);
+    let display = friendly_server_name(server);
+
+    let params =
+        crate::file_system::volume::smb::SmbConnectionParams::new(&resolved_server, share, port, username, password);
+    match connect_smb_volume(share, mount_path, volume_id, params).await {
+        Ok(volume) => {
+            register_replacing_predecessor(volume_id, Arc::new(volume)).await;
+            log::info!("Registered SmbVolume for {} (id={})", mount_path, volume_id);
+            Ok(())
+        }
+        Err(e) => {
+            if is_auth_error(&e) {
+                Err(UpgradeError::Auth)
+            } else {
+                log::warn!(
+                    "Failed to establish smb2 connection for {}/{}: {}",
+                    resolved_server,
+                    share,
+                    e
+                );
+                Err(UpgradeError::Network(format!(
+                    "Can't connect to {}. Check that it's reachable on your network.",
+                    display
+                )))
+            }
+        }
+    }
+}
+
+/// Looks up the mDNS hostname for an IP address from discovered hosts.
+///
+/// Returns the hostname (like "naspolya") without `.local` suffix.
+pub(crate) fn resolve_ip_to_hostname(ip: &str) -> Option<String> {
+    let hosts = get_discovered_hosts();
+    for host in &hosts {
+        if host.ip_address.as_deref() == Some(ip) {
+            // Return the service name (lowercased), which is what Keychain keys use
+            return Some(host.name.to_lowercase());
+        }
+    }
+    None
+}
+
+/// Returns true if `ip` is a literal IPv4 address in a private range (RFC 1918 or
+/// link-local 169.254/16). mDNS can only help for those: public/VPN/Tailscale IPs
+/// won't show up in the local mDNS cache, so there's no point waiting on them.
+///
+/// Returns `false` for non-IP strings (hostnames), since `resolve_ip_to_hostname`
+/// only matches discovered hosts by exact IP.
+pub(crate) fn is_private_ipv4(ip: &str) -> bool {
+    use std::net::Ipv4Addr;
+    let Ok(addr) = ip.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    addr.is_private() || addr.is_link_local()
+}
+
+/// Like `resolve_ip_to_hostname`, but waits briefly for mDNS to populate the
+/// discovered-host cache when the lookup misses on the first try. Solves the
+/// startup race where macOS auto-remounts an SMB share, FSEvents fires before
+/// mDNS has had time to find the host, and `statfs`-derived IP-only Keychain
+/// lookups miss the credentials we have keyed by hostname.
+///
+/// Only waits for private-range IPv4 addresses (where mDNS is plausible) and only
+/// if `is_network_enabled()`. Otherwise returns whatever the immediate sync
+/// lookup gave us. Polls every 100ms up to `timeout`. The caller is responsible
+/// for kicking off discovery via `network::ensure_mdns_started` before calling
+/// this; the wait alone won't start the daemon.
+pub(crate) async fn resolve_ip_to_hostname_with_wait(ip: &str, timeout: std::time::Duration) -> Option<String> {
+    // Fast path: already in the cache.
+    if let Some(hostname) = resolve_ip_to_hostname(ip) {
+        return Some(hostname);
+    }
+    // No point waiting for non-private IPs (Tailscale, public DNS, etc.) or when
+    // networking is disabled by the user.
+    if !is_private_ipv4(ip) || !crate::network::is_network_enabled() {
+        return None;
+    }
+
+    let poll_interval = std::time::Duration::from_millis(100);
+    let start = std::time::Instant::now();
+    while start.elapsed() < timeout {
+        tokio::time::sleep(poll_interval).await;
+        if let Some(hostname) = resolve_ip_to_hostname(ip) {
+            log::debug!(
+                "Resolved IP {} to hostname {} after waiting {:?}",
+                ip,
+                hostname,
+                start.elapsed()
+            );
+            return Some(hostname);
+        }
+    }
+    log::debug!(
+        "Couldn't resolve IP {} to a hostname via mDNS within {:?}; proceeding without",
+        ip,
+        timeout
+    );
+    None
+}
+
+/// Resolves a server address from `statfs` to a connectable address.
+///
+/// `statfs` can return different formats depending on how the mount was created:
+/// - An IP address like `192.168.1.111`: usable as-is
+/// - A DNS hostname like `fileserver.corp.example.com`: usable as-is
+/// - An mDNS service name like `Naspolya._smb._tcp.local`: NOT resolvable by DNS, must be resolved
+///   to an IP via the mDNS discovery state
+///
+/// Returns the resolved IP if possible, otherwise the original string.
+pub(crate) fn resolve_server_address(server: &str) -> String {
+    // Detect mDNS service names (contain "._tcp" or "._udp")
+    if !server.contains("._tcp") && !server.contains("._udp") {
+        return server.to_string();
+    }
+
+    // Extract the service/display name (everything before the first "._")
+    let service_name = server.split("._").next().unwrap_or(server);
+
+    // Look up the discovered host by name (case-insensitive)
+    let hosts = get_discovered_hosts();
+    for host in &hosts {
+        if host.name.eq_ignore_ascii_case(service_name) {
+            if let Some(ref ip) = host.ip_address {
+                log::debug!("Resolved mDNS service name {} to IP {}", server, ip);
+                return ip.clone();
+            }
+            // Host found but no IP yet; try the hostname
+            if let Some(ref hostname) = host.hostname {
+                log::debug!("Resolved mDNS service name {} to hostname {}", server, hostname);
+                return hostname.clone();
+            }
+        }
+    }
+
+    log::warn!(
+        "Could not resolve mDNS service name {} (no matching discovered host)",
+        server
+    );
+    server.to_string()
+}
+
+/// Extracts the friendly display name from a server address.
+///
+/// For mDNS service names like `Naspolya._smb._tcp.local`, returns `Naspolya`.
+/// For IPs or hostnames, tries `resolve_ip_to_hostname`, falls back to the raw string.
+pub(crate) fn friendly_server_name(server: &str) -> String {
+    // mDNS service name: extract the part before "._"
+    if server.contains("._tcp") || server.contains("._udp") {
+        return server.split("._").next().unwrap_or(server).to_string();
+    }
+    // IP address: try to resolve to mDNS hostname
+    resolve_ip_to_hostname(server).unwrap_or_else(|| server.to_string())
+}
+
+/// The server-name forms another app (Finder) might have keyed an SMB password under for
+/// this server, gathered from the discovery state. Finder typically uses the full mDNS
+/// service name (`Naspolya._smb._tcp.local`), while we mount by IP — so for each
+/// discovered host that's the same identity as `server`, we contribute its advertised
+/// name, its `.local` hostname, and the synthesized `{name}._smb._tcp.local` service form.
+/// Pure over `hosts` for testability; the live wrapper feeds `get_discovered_hosts()`.
+/// macOS-only: every caller reads the system keychain, and an ungated definition fails the
+/// Linux build via `#![deny(unused)]`.
+#[cfg(target_os = "macos")]
+pub(crate) fn system_keychain_aliases(server: &str) -> Vec<String> {
+    system_keychain_aliases_from(server, &get_discovered_hosts())
+}
+
+// `test` keeps the pure helper compiling for the unit tests below, which run on Linux too.
+#[cfg(any(target_os = "macos", test))]
+fn system_keychain_aliases_from(server: &str, hosts: &[crate::network::NetworkHost]) -> Vec<String> {
+    use crate::network::server_identity::same_server;
+    let mut out = Vec::new();
+    for h in hosts {
+        let matches = same_server(&h.name, server, hosts)
+            || h.hostname.as_deref().is_some_and(|hn| same_server(hn, server, hosts))
+            || h.ip_address.as_deref() == Some(server);
+        if matches {
+            out.push(h.name.clone());
+            out.push(format!("{}._smb._tcp.local", h.name));
+            if let Some(hn) = &h.hostname {
+                out.push(hn.clone());
+            }
+        }
+    }
+    out
+}
+
+/// Tries to retrieve SMB credentials from the Keychain.
+///
+/// Tries multiple keys: by IP (from statfs), by hostname (from mDNS discovery),
+/// at both share-level and server-level.
+pub(crate) async fn get_keychain_password(
+    server_ip: &str,
+    hostname: Option<&str>,
+    share: &str,
+) -> Option<(String, String)> {
+    let server_ip = server_ip.to_string();
+    let hostname = hostname.map(|s| s.to_string());
+    let share = share.to_string();
+
+    tokio::task::spawn_blocking(move || {
+        use crate::network::keychain;
+
+        // Build a list of server names to try (hostname first, then IP)
+        let mut servers_to_try: Vec<&str> = Vec::new();
+        if let Some(ref h) = hostname {
+            servers_to_try.push(h);
+        }
+        servers_to_try.push(&server_ip);
+
+        for server in &servers_to_try {
+            // Try share-level credentials first (more specific)
+            if let Ok(creds) = keychain::get_credentials(server, Some(&share)) {
+                log::debug!("Found Keychain credentials via {}/{}", server, share);
+                return Some((creds.username, creds.password));
+            }
+            // Try server-level credentials
+            if let Ok(creds) = keychain::get_credentials(server, None) {
+                log::debug!("Found Keychain credentials via {} (server-level)", server);
+                return Some((creds.username, creds.password));
+            }
+        }
+
+        log::debug!("No Keychain credentials for {:?} / {} / {}", hostname, server_ip, share);
+        None
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn system_keychain_aliases_include_the_mdns_service_form_for_an_ip() {
+        use crate::network::{HostSource, NetworkHost};
+        let hosts = [NetworkHost {
+            id: "naspolya".into(),
+            name: "Naspolya".into(),
+            hostname: Some("Naspolya.local".into()),
+            ip_address: Some("192.168.1.111".into()),
+            port: 445,
+            source: HostSource::Discovered,
+        }];
+        // We mount by IP; Finder keyed its password by the mDNS service name. The alias
+        // set must include that form so the keychain lookup can find it.
+        let aliases = system_keychain_aliases_from("192.168.1.111", &hosts);
+        assert!(
+            aliases.contains(&"Naspolya._smb._tcp.local".to_string()),
+            "got {aliases:?}"
+        );
+        assert!(aliases.contains(&"Naspolya.local".to_string()));
+        assert!(aliases.contains(&"Naspolya".to_string()));
+    }
+
+    #[test]
+    fn system_keychain_aliases_empty_for_an_unknown_server() {
+        assert!(system_keychain_aliases_from("10.9.9.9", &[]).is_empty());
+    }
+
+    #[test]
+    fn is_private_ipv4_recognizes_rfc1918_and_link_local() {
+        assert!(is_private_ipv4("10.0.0.1"));
+        assert!(is_private_ipv4("192.168.1.111"));
+        assert!(is_private_ipv4("172.16.5.7"));
+        assert!(is_private_ipv4("169.254.1.2"), "link-local should count");
+    }
+
+    #[test]
+    fn is_private_ipv4_rejects_public_and_special() {
+        assert!(!is_private_ipv4("8.8.8.8"));
+        assert!(!is_private_ipv4("100.64.0.1"), "Tailscale/CGNAT not private");
+        assert!(!is_private_ipv4("127.0.0.1"), "loopback not private");
+        assert!(!is_private_ipv4("naspolya"), "hostnames return false");
+        assert!(!is_private_ipv4(""));
+        assert!(!is_private_ipv4("::1"), "IPv6 currently returns false");
+    }
+
+    /// `resolve_ip_to_hostname_with_wait` must return immediately (no polling)
+    /// when the IP isn't a private-range IPv4 — Tailscale/public DNS won't show
+    /// up in mDNS so there's nothing to wait for.
+    #[tokio::test]
+    async fn wait_helper_returns_immediately_for_non_private_ip() {
+        let start = std::time::Instant::now();
+        let result = resolve_ip_to_hostname_with_wait("8.8.8.8", Duration::from_millis(500)).await;
+        let elapsed = start.elapsed();
+        assert_eq!(result, None);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected fast path (< 50ms), took {:?}",
+            elapsed
+        );
+    }
+
+    /// `resolve_ip_to_hostname_with_wait` must short-circuit when the runtime
+    /// `network.enabled` flag is off, even for a private IP — mDNS isn't running
+    /// so polling would just burn the timeout.
+    #[tokio::test]
+    async fn wait_helper_short_circuits_when_network_disabled() {
+        let prev = crate::network::is_network_enabled();
+        crate::network::set_network_enabled_flag(false);
+
+        let start = std::time::Instant::now();
+        let result = resolve_ip_to_hostname_with_wait("192.168.1.111", Duration::from_millis(500)).await;
+        let elapsed = start.elapsed();
+
+        // Restore before assertions so other tests aren't poisoned by panics.
+        crate::network::set_network_enabled_flag(prev);
+
+        assert_eq!(result, None);
+        assert!(
+            elapsed < Duration::from_millis(50),
+            "expected fast path (< 50ms), took {:?}",
+            elapsed
+        );
+    }
+
+    /// Times out gracefully when no host ever shows up in the cache (and falls
+    /// back to `None` so the caller can use IP-only Keychain lookup).
+    #[tokio::test]
+    async fn wait_helper_times_out_gracefully() {
+        // Ensure network is "enabled" so we exercise the polling path.
+        let prev = crate::network::is_network_enabled();
+        crate::network::set_network_enabled_flag(true);
+
+        // Use a unique private IP that no test has ever populated, so the cache
+        // miss is deterministic.
+        let timeout = Duration::from_millis(300);
+        let start = std::time::Instant::now();
+        let result = resolve_ip_to_hostname_with_wait("10.255.255.254", timeout).await;
+        let elapsed = start.elapsed();
+
+        crate::network::set_network_enabled_flag(prev);
+
+        assert_eq!(result, None);
+        assert!(
+            elapsed >= timeout,
+            "should have polled until timeout; elapsed {:?}",
+            elapsed
+        );
+        // Generous upper bound — single poll interval slack.
+        assert!(
+            elapsed < timeout + Duration::from_millis(250),
+            "shouldn't blow past timeout by much; elapsed {:?}",
+            elapsed
+        );
+    }
+
+    // ── register_replacing_predecessor ─────────────────────────────────
+
+    /// A minimal `Volume` impl whose only purpose is to record whether
+    /// `on_unmount` was called. Used to verify `register_replacing_predecessor`
+    /// runs the cleanup hook on the displaced volume.
+    mod tracking {
+        use crate::file_system::listing::metadata::FileEntry;
+        use crate::file_system::volume::{SpaceInfo, Volume, VolumeError};
+        use std::future::Future;
+        use std::path::{Path, PathBuf};
+        use std::pin::Pin;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        pub(super) struct TrackingVolume {
+            pub(super) on_unmount_called: Arc<AtomicBool>,
+            root: PathBuf,
+        }
+
+        impl TrackingVolume {
+            pub(super) fn create(label: &str) -> (Arc<dyn Volume>, Arc<AtomicBool>) {
+                let flag = Arc::new(AtomicBool::new(false));
+                let vol = Arc::new(Self {
+                    on_unmount_called: Arc::clone(&flag),
+                    root: PathBuf::from(format!("/tmp/tracking-{label}")),
+                }) as Arc<dyn Volume>;
+                (vol, flag)
+            }
+        }
+
+        impl Volume for TrackingVolume {
+            fn name(&self) -> &str {
+                "tracking"
+            }
+            fn root(&self) -> &Path {
+                &self.root
+            }
+            fn as_any(&self) -> &dyn std::any::Any {
+                self
+            }
+            fn list_directory<'a>(
+                &'a self,
+                _path: &'a Path,
+                _on_progress: Option<&'a (dyn Fn(crate::file_system::volume::ListingProgress) + Sync + 'a)>,
+            ) -> Pin<Box<dyn Future<Output = Result<Vec<FileEntry>, VolumeError>> + Send + 'a>> {
+                Box::pin(async { Err(VolumeError::NotSupported) })
+            }
+            fn get_metadata<'a>(
+                &'a self,
+                _path: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<FileEntry, VolumeError>> + Send + 'a>> {
+                Box::pin(async { Err(VolumeError::NotSupported) })
+            }
+            fn exists<'a>(&'a self, _path: &'a Path) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+                Box::pin(async { false })
+            }
+            fn is_directory<'a>(
+                &'a self,
+                _path: &'a Path,
+            ) -> Pin<Box<dyn Future<Output = Result<bool, VolumeError>> + Send + 'a>> {
+                Box::pin(async { Err(VolumeError::NotSupported) })
+            }
+            fn get_space_info<'a>(
+                &'a self,
+            ) -> Pin<Box<dyn Future<Output = Result<SpaceInfo, VolumeError>> + Send + 'a>> {
+                Box::pin(async { Err(VolumeError::NotSupported) })
+            }
+            fn on_unmount(&self) {
+                self.on_unmount_called.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// `register_replacing_predecessor` must call `on_unmount` on whatever
+    /// `Volume` is currently registered at the target id before installing the
+    /// new one. Without this, the predecessor's `unmounted` flag never flips and
+    /// any in-flight `attempt_reconnect` could install a fresh session into a
+    /// volume that's no longer in the manager.
+    #[tokio::test]
+    async fn predecessor_on_unmount_runs_before_replace() {
+        use std::sync::atomic::Ordering;
+
+        let volume_id = "test-register-replacing-predecessor-replace";
+        let manager = crate::file_system::get_volume_manager();
+
+        let (old_volume, old_flag) = tracking::TrackingVolume::create("old");
+        let (new_volume, new_flag) = tracking::TrackingVolume::create("new");
+
+        manager.register(volume_id, old_volume);
+        assert!(!old_flag.load(Ordering::Relaxed));
+
+        register_replacing_predecessor(volume_id, std::sync::Arc::clone(&new_volume)).await;
+
+        assert!(
+            old_flag.load(Ordering::Relaxed),
+            "displaced volume's on_unmount must have been called"
+        );
+        assert!(
+            !new_flag.load(Ordering::Relaxed),
+            "new volume's on_unmount must not be called"
+        );
+
+        let current = manager.get(volume_id).expect("new volume should be registered");
+        assert!(
+            std::sync::Arc::ptr_eq(&current, &new_volume),
+            "new volume should be the one registered under volume_id"
+        );
+
+        manager.unregister(volume_id);
+    }
+
+    /// When no predecessor exists, `register_replacing_predecessor` just
+    /// registers — no `on_unmount` call (there's nothing to call it on), no
+    /// panic.
+    #[tokio::test]
+    async fn register_with_no_predecessor_just_registers() {
+        let volume_id = "test-register-replacing-predecessor-fresh";
+        let manager = crate::file_system::get_volume_manager();
+        manager.unregister(volume_id); // belt-and-suspenders in case a prior test leaked.
+
+        let (new_volume, new_flag) = tracking::TrackingVolume::create("fresh");
+        register_replacing_predecessor(volume_id, std::sync::Arc::clone(&new_volume)).await;
+
+        assert!(!new_flag.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(manager.get(volume_id).is_some());
+
+        manager.unregister(volume_id);
+    }
+}

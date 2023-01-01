@@ -1,0 +1,1202 @@
+/* Design tokens for the Cmdr desktop app.
+ * See /.interface-design/system.md for the design system specification.
+ *
+ * These variables serve as the single source of truth for all colors, spacing,
+ * and typography. They are used in scoped CSS throughout the app.
+ *
+ * Future: Can be modified at runtime for user theme customization. */
+
+:root {
+  /* Declare support for both color schemes so WKWebView adapts native
+     * elements (scrollbars, form controls) to the current system appearance. */
+  color-scheme: light dark;
+
+  /* === Backgrounds === */
+  /* Main-window backgrounds are fully opaque. The settings window has its
+     own translucent palette further down (`--color-bg-settings-primary` +
+     sidebar tokens) — it's the only window that opts into the macOS
+     `NSVisualEffectView` (Sidebar material). */
+  --color-bg-primary: #ffffff;
+  --color-bg-secondary: #f5f5f5;
+  --color-bg-tertiary: #e8e8e8;
+  /* Status-bar surface, slightly darker than `--color-bg-secondary` so the
+     `SelectionInfo` band reads as distinct from the function-key bar
+     below it. */
+  --color-bg-info-bar: #ececec;
+  /* Inactive tab surface — slightly darker than `--color-bg-secondary` in
+     light mode, slightly lighter in dark mode. The contrast against the
+     active tab (which uses `bg-secondary`) is what conveys "this tab
+     isn't selected" without needing a hard border. `.tab-bar` uses this
+     too so the empty area around tabs blends with the inactive tabs. */
+  --color-bg-tab-inactive: #e6e6e6;
+  /* Faint vertical hairline between adjacent inactive tabs. */
+  --color-tab-separator: rgba(0, 0, 0, 0.12);
+
+  /* === Settings-window translucency ===
+     The settings window opens with `transparent: true` +
+     `setEffects({ effects: ['sidebar'] })` (see `settings-window.ts`), so
+     the tokens below sit on top of a live `NSVisualEffectView` Sidebar
+     material. Tuned for a clear liquid-glass look without sacrificing AA;
+     verified manually against busy wallpapers (the `a11y-contrast` matrix
+     doesn't synthesize settings-window combos). */
+  /* Window backdrop tint */
+  --color-bg-settings-primary: rgba(255, 255, 255, 0.6);
+  /* Sidebar gradient (light): near-white "card" slightly *lighter* than
+     the rest of the window. A subtle two-stop gradient (darker top-left →
+     ~10% brighter bottom-right) gives the card a faint diagonal lift. */
+  --color-bg-sidebar-from: rgba(255, 255, 255, 0.9);
+  --color-bg-sidebar-to: rgba(255, 255, 255, 0.96);
+  /* Sidebar 1 px outline + faint right-leaning shadow so the card visibly
+     floats over the vibrant frame around it. Dark mode swaps both for a
+     regular border + no shadow (the bg contrast alone does the work). */
+  --color-sidebar-border: rgba(255, 255, 255, 0.95);
+  --shadow-sidebar: 6px 0 18px rgba(0, 0, 0, 0.04), 0 2px 8px rgba(0, 0, 0, 0.03);
+
+  /* === Frosted-glass material (tooltips, filter-chip popovers) ===
+     Shared values so every glass surface in the app reads as one material.
+     `--color-bg-glass` is the translucent fill (pre-blur); `--color-border-glass`
+     is the hairline that defines the surface against any wallpaper underneath.
+     The blur itself is applied per-component via `backdrop-filter: saturate(180%) blur(20px)`. */
+  --color-bg-glass: rgba(245, 245, 245, 0.72);
+  --color-border-glass: rgba(0, 0, 0, 0.12);
+
+  /* === Borders === */
+  --color-border-strong: #bbb;
+  --color-border: #ddd;
+  --color-border-subtle: #e8e8e8;
+
+  /* === Text === */
+  --color-text-primary: #1a1a1a;
+  --color-text-secondary: #666666;
+  --color-text-tertiary: #666666;
+
+  /* === macOS system accent colors (for reference / testing) ===
+     * These are the fixed colors returned by NSColor.controlAccentColor().
+     * "Multicolor" (the default macOS option) returns Blue. */
+  --color-apple-blue: #087aff;
+  --color-apple-purple: #a54fa7;
+  --color-apple-pink: #f74f9f;
+  --color-apple-red: #ff5157;
+  --color-apple-orange: #f6821b;
+  --color-apple-yellow: #ffc601;
+  --color-apple-green: #61bb46;
+  --color-apple-graphite: #8b8c8c;
+
+  /* === Interactive States ===
+     * These accent colors are CSS fallbacks only. At runtime, the Rust backend
+     * reads the macOS system accent color and overrides --color-accent via
+     * accent-color.ts → initAccentColor(). See src-tauri/src/accent_color.rs. */
+  --color-accent: #d4a006;
+  /* First-paint / fallback only. `accent-color.ts:applyDerivedAccentTokens`
+     overrides this at runtime to either `#000000` or `#ffffff`, whichever
+     gives higher contrast against the active accent. The static `#1a1a1a`
+     here is fine for the Cmdr-gold fallback; for the runtime macOS accents
+     the JS path is what keeps primary-button text readable, in particular
+     on Apple Purple, where dark text falls below AA. */
+  --color-accent-fg: #1a1a1a;
+  --color-accent-text: color-mix(
+    in srgb,
+    var(--color-accent),
+    black 65%
+  ); /* Darkened accent for a11y when used as foreground text (≥4.5:1 on --color-bg-secondary) */
+  --color-accent-hover: color-mix(in oklch, var(--color-accent), white 15%);
+  --color-accent-subtle: color-mix(in oklch, var(--color-accent), transparent 85%);
+  --color-cmdr-gold: #d4a006;
+  --color-cmdr-blue: #4a9eff;
+  --color-cmdr-purple: #7c3aed;
+  --color-system-accent: #d4a006; /* Updated at runtime by accent-color.ts */
+
+  /* === Cursor (row highlight in file lists) === */
+  --color-cursor-inactive: color-mix(in srgb, var(--color-bg-tertiary), transparent 60%);
+  --color-cursor-active: color-mix(in oklch, var(--color-accent), transparent 80%);
+  /* Faint accent-colored hairline painted as an `inset` box-shadow around
+     the row under the cursor (in both focused and unfocused states). It
+     differentiates the cursor row from a selected row whose background is
+     a similar luminance and helps the user keep track of position
+     regardless of pane tint or selection state. Subtle by design — 35%
+     alpha. */
+  --color-cursor-outline: color-mix(in oklch, var(--color-accent), transparent 65%);
+
+  /* === Semantic Colors === */
+  --color-allow: #2e7d32;
+  --color-error: #d32f2f;
+  --color-error-bg: #fef2f2;
+  --color-error-border: #fecaca;
+  /* Darker variant for text in error contexts: guarantees ≥4.5:1 on `--color-error-bg`
+     and similar tinted bgs (the non-text `--color-error` at `#d32f2f` only reaches ~4:1). */
+  --color-error-text: #b91c1c;
+  --color-warning: #e65100;
+  --color-warning-bg: rgba(230, 81, 0, 0.1);
+  /* Opaque sibling for full-surface uses (modal dialogs) where the translucent
+     `--color-warning-bg` would let the layer beneath bleed through. Matches the
+     visual of the translucent tint when composited over `--color-bg-secondary`. */
+  --color-warning-bg-solid: color-mix(in srgb, var(--color-warning) 10%, var(--color-bg-secondary));
+  /* Same reasoning as `--color-error-text`: the brand `--color-warning` at `#e65100`
+     clocks ~3.3:1 on the warning tint; this darker variant meets AA. */
+  --color-warning-text: #9a3412;
+
+  /* Disk usage bar: solid colors mixed against the track for clean layering.
+     * Uses color-mix against the border color (not transparent) to avoid
+     * muddy blending when the semi-transparent fill sits atop the track. */
+  --color-disk-ok: color-mix(in srgb, var(--color-allow) 60%, var(--color-border));
+  --color-disk-warning: color-mix(in srgb, var(--color-warning) 70%, var(--color-border));
+  --color-disk-danger: var(--color-error);
+  --color-disk-track: var(--color-border);
+
+  /* === Toast tints (tuned per scheme so info reads blue, warn reads amber, error reads red) === */
+  --color-toast-info-stripe: #2563eb;
+  --color-toast-info-bg: #eff6ff;
+  --color-toast-warn-stripe: #d4a006;
+  --color-toast-warn-bg: #fef9ee;
+  --color-toast-error-bg: #fef2f2;
+  --color-toast-success-stripe: #16a34a;
+  --color-toast-success-bg: #f0fdf4;
+
+  /* === Striped rows (zebra striping for file lists) ===
+     A faint black overlay (~4% alpha) that composites over whatever
+     pane bg sits beneath. Translucent on purpose: when a pane is
+     tinted via `appearance.tint{Local,Smb,Mtp}`, the tint shows
+     through the stripe so the zebra pattern keeps the pane's hue
+     instead of falling back to a neutral gray. The `row_state_matrix`
+     a11y synthesizer composites this over the resolved pane bg per
+     tint, so the WCAG check covers every (tint × mode) combination. */
+  --color-bg-stripe: rgba(0, 0, 0, 0.04);
+
+  /* === Volume tint palette (12 hues + none) ===
+     The 100% saturated swatches shown in the Settings color picker for
+     `appearance.tint{Local,Smb,Mtp}`. At pane render time, the chosen tint
+     is mixed against `--color-bg-primary` at `--pane-tint-fg-pct` (10%
+     light / 15% dark, raised to 15% / 25% under `prefers-contrast: more`)
+     and applied to `.file-pane` from `FilePane.svelte`. Tuned at full
+     saturation for clear identity in the picker; the
+     `color-mix(in oklch, …)` does the heavy lifting on perceptual
+     uniformity once thinned out. */
+  --color-tint-red: #ef4444;
+  --color-tint-orange: #f97316;
+  --color-tint-amber: #f59e0b;
+  --color-tint-lime: #84cc16;
+  --color-tint-green: #22c55e;
+  --color-tint-teal: #14b8a6;
+  --color-tint-cyan: #06b6d4;
+  --color-tint-blue: #3b82f6;
+  --color-tint-indigo: #6366f1;
+  --color-tint-purple: #a855f7;
+  --color-tint-pink: #ec4899;
+  --color-tint-brown: #92400e;
+
+  /* Tint mix intensity. The pane bg is `--color-bg-primary` mixed with the
+     chosen tint at these percentages. Light baseline is 10%; the dark-mode
+     block lifts it to 15% (dark surfaces have less luminance headroom);
+     `prefers-contrast: more` adds another step on top (15% / 25%). */
+  --pane-tint-bg-pct: 90%;
+  --pane-tint-fg-pct: 10%;
+
+  /* === Selection ===
+   * Selected-row text reads `--color-selection-fg`. Inspired by Total
+   * Commander, we use red for selection — distinct enough from the
+   * default text color (black on light, white on dark) by hue and
+   * luminance to read clearly. The primary value carries the identity
+   * across the full row-state matrix; the fallback drops back to
+   * `--color-text-primary` for the dark + tinted + cursor-active corner
+   * where no AA-clearing red exists. The CSS rule that switches between
+   * them lives further down (search for "selection-fg fallback"). The
+   * contrast checker's `row_state_matrix.go` synthesizer mirrors it. */
+  --color-selection-fg-primary: #cc0000;
+  --color-selection-fg-cursor: #a30000;
+  --color-selection-fg-fallback: var(--color-text-primary);
+  --color-selection-fg: var(--color-selection-fg-primary);
+  /* Selection background and hairline border applied to selected rows in
+   * both modes. Light mode: faint gray bg a touch darker than
+   * `--color-bg-primary` (lower than the stripe color, more distinct from
+   * the warm cursor highlight by luminance) and a faint dark hairline
+   * between consecutive selected rows. Dark mode: darker bg, faint white
+   * hairline. Border draws as `inset` box-shadow so row height doesn't
+   * change. Both axes are purely there to keep dense selections visually
+   * countable on top of the red text identity. */
+  --color-selection-bg: #f2f2f2;
+  --color-selection-border: rgba(0, 0, 0, 0.03);
+
+  /* === Git portal ===
+     * Distinct from `--color-accent` to keep the "you're in history-land" feel
+     * subtle and not alarming. A muted teal works well against the gold accent
+     * without competing visually. Used by the breadcrumb chip and the
+     * `.git/...` segment color. Pairs with `--color-git-portal-text` for body
+     * text contrast on tinted backgrounds. */
+  --color-git-portal: #0d7c8a;
+  --color-git-portal-text: #0a5d68;
+  --color-git-portal-subtle: color-mix(in oklch, var(--color-git-portal), transparent 85%);
+
+  /* === Overlays === */
+  --color-overlay: color-mix(in srgb, black, transparent 50%);
+  --color-overlay-light: color-mix(in srgb, black, transparent 60%);
+  --color-overlay-heavy: color-mix(in srgb, black, transparent 40%);
+  --color-drag-overlay-bg: #1e1e1e;
+
+  /* === Hover tints (subtle background shifts for interactive items) === */
+  --color-tint-hover: color-mix(in srgb, black, transparent 96%);
+
+  /* === Focus ring shadow === */
+  --shadow-focus-contrast: 0 0 0 4px color-mix(in srgb, black, transparent 90%);
+
+  /* === Search Highlight === */
+  --color-highlight: rgba(255, 213, 0, 0.4);
+  --color-highlight-active: rgba(255, 150, 50, 0.6);
+
+  /* === Size tier colors ===
+     * Three palettes selectable via the `appearance.sizeColors` setting,
+     * applied as a `data-size-colors` attribute on `<html>` by the settings
+     * applier. The default block here is the Rainbow palette so first paint
+     * matches the default setting value.
+     *
+     * Light mode uses saturated dark hues (no gray mix) so tiers stay visually
+     * distinct against white surfaces. Every value clears WCAG AA against the
+     * lightest background we render sizes on (`--color-bg-tertiary`). Dark
+     * mode keeps the legacy bright-hue formula; see the `@media
+     * (prefers-color-scheme: dark)` override below. */
+  --color-size-bytes: #097309;
+  --color-size-kb: #806300;
+  --color-size-mb: #9a4800;
+  --color-size-gb: #c01e1e;
+  --color-size-tb: #7a30b0;
+
+  /* === Size tier colors: selected state (gold depth progression) === */
+  --color-size-bytes-selected: color-mix(in srgb, var(--color-text-secondary) 40%, var(--color-selection-fg));
+  --color-size-kb-selected: color-mix(in srgb, var(--color-text-secondary) 25%, var(--color-selection-fg));
+  --color-size-mb-selected: color-mix(in srgb, var(--color-text-secondary) 15%, var(--color-selection-fg));
+  --color-size-gb-selected: color-mix(in srgb, var(--color-text-secondary) 5%, var(--color-selection-fg));
+  --color-size-tb-selected: var(--color-selection-fg);
+
+  /* === Date age tier colors ===
+     * Three palettes selectable via the `appearance.dateColors` setting,
+     * applied as a `data-date-colors` attribute on `<html>` by the settings
+     * applier. The default block here is the App palette (matches the default
+     * setting value, so first paint is correct even before the applier runs).
+     * Four tiers (fresh / recent / aging / old) applied per date component
+     * (year, month, day, time) by the formatter in
+     * `lib/settings/format-utils.ts`.
+     *
+     * The App palette fades from the active app color (newest) toward the
+     * secondary text color (oldest); since both source vars are scheme-aware,
+     * one declaration covers both light and dark. The Wilting palette below
+     * uses explicit per-scheme hex values. */
+  --color-age-fresh: var(--color-accent);
+  --color-age-recent: color-mix(in srgb, var(--color-text-secondary) 45%, var(--color-accent));
+  --color-age-aging: color-mix(in srgb, var(--color-text-secondary) 70%, var(--color-accent));
+  --color-age-old: color-mix(in srgb, var(--color-text-secondary) 90%, var(--color-accent));
+  /* No per-tier selection token: selected rows route through the existing
+     `.is-selected .col-date` (and equivalent) rules in each view, which
+     collapse the whole cell to `--color-selection-fg`. */
+
+  /* === Spacing === */
+  --spacing-xxs: 2px;
+  --spacing-xs: 4px;
+  --spacing-sm: 8px;
+  --spacing-md: 12px;
+  --spacing-lg: 16px;
+  --spacing-xl: 24px;
+  --spacing-2xl: 32px;
+
+  /* === Sizing ===
+   * `--spacing-icon-size` scales the file-list icon column with the user's
+   * text size. The 16 base mirrors the historical hardcoded width; density
+   * is intentionally NOT a factor (the densityMappings `iconSize` field is
+   * unused for now; revisit once density is reworked).
+   *
+   * Row height and density-spacing flow through JS getters (inline `style=`
+   * on virtualized rows), so they're not declared as CSS tokens. Keeping
+   * them out of CSS prevents stylelint from surfacing them as "unused".
+   */
+  --spacing-tab-bar-height: calc(28px * var(--font-scale));
+  --spacing-icon-size: calc(16px * var(--font-scale));
+
+  /* === Typography ===
+   * Sizes are in rem so they scale with `html` font-size, which itself follows
+   * `--font-scale` (system Accessibility × user setting). At scale 1, the
+   * pixel values match the inline comments below and 1rem = 16px.
+   *
+   * `--font-scale` is written to `:root` by `lib/text-size.svelte.ts` on
+   * startup; the `1` here is the static default for the moments before it
+   * runs (e.g. before SvelteKit hydrates).
+   */
+  --font-system: -apple-system, BlinkMacSystemFont, system-ui, sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --font-scale: 1;
+  --font-size-xs: 0.625rem; /* 10px */
+  --font-size-sm: 0.75rem; /* 12px */
+  --font-size-md: 0.875rem; /* 14px */
+  --font-size-lg: 1rem; /* 16px */
+  --font-size-xl: 1.25rem; /* 20px */
+
+  /* === Border radius === */
+  --radius-xs: 2px;
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  /* Mid-large radius — used for "card" elements inside translucent windows
+     (e.g., the settings-window sidebar). */
+  --radius-xl: 20px;
+  /* Window-level radius. Mirrors the `windowEffects.radius` set in
+     `settings-window.ts` so the webview's content clips at the same curve
+     the NSWindow does (no square-corner vibrancy leak). Matches Apple's
+     Sequoia/Tahoe stock material-panel window radius. */
+  --radius-xxl: 29px;
+  --radius-full: 9999px;
+
+  /* === Shadows (light) === */
+  --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.12);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.1);
+  --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.15);
+  --shadow-focus: 0 0 0 3px var(--color-accent-subtle);
+
+  /* === Transitions === */
+  --transition-fast: 100ms ease;
+  --transition-base: 150ms ease;
+  --transition-slow: 200ms ease;
+
+  /* === Window chrome ===
+     Height of the macOS overlay title bar. Single source of truth: the main
+     window's `.title-bar` sizes itself to this, and every full-window modal
+     backdrop starts at this offset (`inset: var(--titlebar-height) 0 0 0`) so
+     the scrim never covers the title bar — the OS window-drag region stays live
+     while a dialog is open. Windows with a taller bar (the viewer's toolbar)
+     override this on their own root so their backdrops stay precise. */
+  --titlebar-height: 27px;
+
+  /* === Z-index scale === */
+  --z-base: 0;
+  --z-sticky: 10;
+  --z-dropdown: 100;
+  --z-overlay: 200;
+  --z-modal: 300;
+  --z-notification: 400;
+  /* Tooltips (above all other layers) */
+  --z-tooltip: 500;
+
+  /* === Sheet (onboarding wizard and other ~90% viewport overlays) ===
+     The wizard uses a soft sheet over the running app: frosted backdrop,
+     rounded corners, lifted off the canvas. Tokens live here so future
+     full-viewport sheets share the same proportions and feel. */
+  --sheet-width-fraction: 90vw;
+  --sheet-height-fraction: 90vh;
+  --sheet-max-width: 1200px;
+  --sheet-max-height: 900px;
+  --sheet-radius: var(--radius-lg);
+  --sheet-backdrop-blur: 10px;
+  --sheet-backdrop-color: var(--color-overlay-heavy);
+}
+
+/* === Size tier palette: App ===
+   Depth progression based on the active app color, so the gradient tracks
+   whatever the user's system / Cmdr-gold app color resolves to. */
+:root[data-size-colors='app'] {
+  --color-size-bytes: color-mix(in srgb, var(--color-text-secondary) 85%, var(--color-accent));
+  --color-size-kb: color-mix(in srgb, var(--color-text-secondary) 70%, var(--color-accent));
+  --color-size-mb: color-mix(in srgb, var(--color-text-secondary) 55%, var(--color-accent));
+  --color-size-gb: color-mix(in srgb, var(--color-text-secondary) 40%, var(--color-accent));
+  --color-size-tb: var(--color-accent);
+}
+
+/* === Size tier palette: None ===
+   All tiers fall back to the secondary text color (no coloring). The
+   selected variants also flatten so a selected row doesn't fall back to
+   the gradient otherwise baked into `--color-size-*-selected`. */
+:root[data-size-colors='none'] {
+  --color-size-bytes: var(--color-text-secondary);
+  --color-size-kb: var(--color-text-secondary);
+  --color-size-mb: var(--color-text-secondary);
+  --color-size-gb: var(--color-text-secondary);
+  --color-size-tb: var(--color-text-secondary);
+  --color-size-bytes-selected: var(--color-selection-fg);
+  --color-size-kb-selected: var(--color-selection-fg);
+  --color-size-mb-selected: var(--color-selection-fg);
+  --color-size-gb-selected: var(--color-selection-fg);
+  --color-size-tb-selected: var(--color-selection-fg);
+}
+
+/* === Date age palette: Wilting (light) ===
+   Saturated dark hues mirroring the size palette: dark green → greenish
+   yellow → brownish yellow → brown. No "lighter green" step (user spec).
+   Every value clears WCAG AA against `--color-bg-primary`; verified by
+   `scripts/check-a11y-contrast`. Dark mode override lives in the
+   `@media (prefers-color-scheme: dark)` block below. */
+:root[data-date-colors='wilting'] {
+  --color-age-fresh: #097309;
+  --color-age-recent: #7e7800;
+  --color-age-aging: #8a5a00;
+  --color-age-old: #6e2a08;
+}
+
+/* === Date age palette: None ===
+   All tiers fall back to the secondary text color (no coloring). */
+:root[data-date-colors='none'] {
+  --color-age-fresh: var(--color-text-secondary);
+  --color-age-recent: var(--color-text-secondary);
+  --color-age-aging: var(--color-text-secondary);
+  --color-age-old: var(--color-text-secondary);
+}
+
+/* selection-fg fallback: dark mode + pane tint + focused cursor on a selected
+   row. In this state the row bg becomes the translucent yellow accent
+   composited over a tinted dark surface — Y around 0.09. Even the brightest
+   gold we'd be willing to call "selection identity" can't reach 4.5:1 there.
+   Drop to `--color-text-primary` so the row stays readable; the gold
+   identity is sacrificed only in this one corner. The size tiers
+   (`--color-size-*-selected`) derive from `--color-selection-fg`, so they
+   switch in lockstep. Mirrored in `row_state_matrix.go`'s synthesizer. */
+@media (prefers-color-scheme: dark) {
+  .file-pane[data-pane-tint] .full-list-container.is-focused .file-entry.is-selected.is-under-cursor {
+    --color-selection-fg: var(--color-selection-fg-fallback);
+  }
+}
+
+/* Old-WebKit fallback (light mode).
+ *
+ * `color-mix()` arrived in Safari 16.2 (Dec 2022) and `color-mix(in oklch, …)`
+ * in 16.4 (Mar 2023). macOS 12 Monterey ships with Safari 15.x out of the box,
+ * and Tauri's WKWebView tracks the system Safari. When a `color-mix()` value
+ * fails to parse, the entire declaration is invalid and the variable goes
+ * unset — disk-bar fills, the file-list cursor row, the primary-button hover,
+ * and the dark-mode size palette all silently lose their color.
+ *
+ * This block redeclares each `color-mix()`-derived token as a static sRGB
+ * approximation. Old WebKit honors these (the `@supports not` gate triggers
+ * because it doesn't understand `color-mix()`); modern WebKit skips the block
+ * entirely. For tokens that follow the user's live macOS accent color,
+ * `accent-color.ts` additionally writes concrete hex onto `:root` at runtime,
+ * which overrides both branches.
+ *
+ * Order matters: `:root[data-size-colors=…]` / `[data-date-colors=…]` overrides
+ * land *before* this block but only carry the `color-mix()` declarations, so
+ * on old WebKit the alternate palettes silently collapse to the static
+ * defaults declared here. Acceptable trade-off — the four visible bugs are
+ * the priority. Keep this list in sync with the `color-mix()` definitions
+ * above; the `@supports`-based check in `scripts/check-css-fallbacks/`
+ * surfaces additions that lack a fallback.
+ */
+@supports not (color: color-mix(in oklch, red, blue)) {
+  :root {
+    --color-accent-text: #4a3802;
+    --color-accent-hover: #daae2b;
+    --color-accent-subtle: rgba(212, 160, 6, 0.15);
+    --color-cursor-inactive: rgba(232, 232, 232, 0.4);
+    --color-cursor-active: rgba(212, 160, 6, 0.2);
+    --color-cursor-outline: rgba(212, 160, 6, 0.35);
+    --color-warning-bg-solid: #f3e5dc;
+    --color-disk-ok: #74a376;
+    --color-disk-warning: #e47b42;
+    --color-git-portal-subtle: rgba(13, 124, 138, 0.15);
+    --color-overlay: rgba(0, 0, 0, 0.5);
+    --color-overlay-light: rgba(0, 0, 0, 0.4);
+    --color-overlay-heavy: rgba(0, 0, 0, 0.6);
+    --color-tint-hover: rgba(0, 0, 0, 0.04);
+    --shadow-focus-contrast: 0 0 0 4px rgba(0, 0, 0, 0.1);
+    --color-size-bytes-selected: #a18a40;
+    --color-size-kb-selected: #b09337;
+    --color-size-mb-selected: #ba9930;
+    --color-size-gb-selected: #c49f2a;
+    --color-age-recent: #a38631;
+    --color-age-aging: #877749;
+    --color-age-old: #716c5c;
+  }
+}
+
+/* DEV-ONLY: mirrors the `@supports not (...)` block above so we can verify the
+   old-WebKit look on a modern Mac. Activated by `VITE_CMDR_FORCE_OLD_WEBKIT=1`
+   on `pnpm dev`, which sets `data-force-old-webkit` on `<html>` from
+   `webkit-compat.ts`. Keep these values identical to the `@supports` block;
+   stylelint won't catch drift here. */
+:root[data-force-old-webkit] {
+  --color-accent-text: #4a3802;
+  --color-accent-hover: #daae2b;
+  --color-accent-subtle: rgba(212, 160, 6, 0.15);
+  --color-cursor-inactive: rgba(232, 232, 232, 0.4);
+  --color-cursor-active: rgba(212, 160, 6, 0.2);
+  --color-cursor-outline: rgba(212, 160, 6, 0.35);
+  --color-warning-bg-solid: #f3e5dc;
+  --color-disk-ok: #74a376;
+  --color-disk-warning: #e47b42;
+  --color-git-portal-subtle: rgba(13, 124, 138, 0.15);
+  --color-overlay: rgba(0, 0, 0, 0.5);
+  --color-overlay-light: rgba(0, 0, 0, 0.4);
+  --color-overlay-heavy: rgba(0, 0, 0, 0.6);
+  --color-tint-hover: rgba(0, 0, 0, 0.04);
+  --shadow-focus-contrast: 0 0 0 4px rgba(0, 0, 0, 0.1);
+  --color-size-bytes-selected: #a18a40;
+  --color-size-kb-selected: #b09337;
+  --color-size-mb-selected: #ba9930;
+  --color-size-gb-selected: #c49f2a;
+  --color-age-recent: #a38631;
+  --color-age-aging: #877749;
+  --color-age-old: #716c5c;
+}
+
+/* Dark Mode - automatically applied when user's system prefers dark mode */
+@media (prefers-color-scheme: dark) {
+  :root {
+    /* === Backgrounds (dark, main window — opaque) === */
+    --color-bg-primary: #1e1e1e;
+    --color-bg-secondary: #2a2a2a;
+    --color-bg-tertiary: #333333;
+    /* Status band, slightly lighter than secondary (opposite of light
+       mode) so it lifts away from the function-key bar below. */
+    --color-bg-info-bar: #323232;
+    /* Inactive tab surface: darker than secondary so unselected tabs read
+       as recessed against the active tab. Tab-bar uses this too. */
+    --color-bg-tab-inactive: #1e1e1e;
+    /* Tab separator (dark): light hairline visible against the tab
+       surfaces around it. */
+    --color-tab-separator: rgba(255, 255, 255, 0.12);
+
+    /* === Settings-window translucency (dark) ===
+       See the light-mode counterpart at the top of this file for the
+       why. Both gradient stops sit *darker* than the main window bg in
+       this mode, with a slight diagonal brightening so the sidebar card
+       reads as one panel. */
+    --color-bg-settings-primary: rgba(30, 30, 30, 0.7);
+    --color-bg-sidebar-from: rgba(18, 18, 18, 0.78);
+    --color-bg-sidebar-to: rgba(38, 38, 38, 0.72);
+    /* Neutral border + no shadow in dark mode: the bg contrast alone
+       separates the card from the surrounding frame. */
+    --color-sidebar-border: var(--color-border);
+    --shadow-sidebar: none;
+
+    /* Frosted-glass material (dark). Pair with the light-mode defaults above. */
+    --color-bg-glass: rgba(42, 42, 42, 0.72);
+    --color-border-glass: rgba(255, 255, 255, 0.1);
+
+    /* === Borders === */
+    --color-border-strong: #555555;
+    --color-border: #444444;
+    --color-border-subtle: #333333;
+
+    /* === Text === */
+    --color-text-primary: #e8e8e8;
+    --color-text-secondary: #b0b0b0;
+    --color-text-tertiary: #a0a0a0;
+
+    /* === Interactive States (fallbacks; see light-mode comment above) === */
+    --color-accent: #ffc206;
+    --color-accent-text: var(--color-accent); /* Bright accent is already readable on dark backgrounds */
+    --color-accent-hover: color-mix(in oklch, var(--color-accent), white 10%);
+    --color-accent-subtle: color-mix(in oklch, var(--color-accent), transparent 85%);
+    --color-cmdr-gold: #ffc206;
+    --color-system-accent: #ffc206; /* Updated at runtime by accent-color.ts */
+
+    /* === Cursor (row highlight in file lists) === */
+    --color-cursor-inactive: color-mix(in srgb, var(--color-bg-tertiary), transparent 60%);
+    --color-cursor-active: color-mix(in oklch, var(--color-accent), transparent 80%);
+
+    /* === Semantic Colors === */
+    --color-allow: #66bb6a;
+    --color-error: #f44336;
+    --color-error-bg: #450a0a;
+    --color-error-border: #7f1d1d;
+    /* Light-on-dark text variant (see light-mode comment). ≥4.5:1 on `--color-error-bg`. */
+    --color-error-text: #fca5a5;
+    --color-warning: #f5a623;
+    --color-warning-bg: rgba(245, 166, 35, 0.15);
+    /* Opaque sibling for full-surface uses; see light-mode comment. */
+    --color-warning-bg-solid: color-mix(in srgb, var(--color-warning) 15%, var(--color-bg-secondary));
+    --color-warning-text: #fdba74;
+
+    /* Disk usage bar: solid colors, same mixing strategy as light mode */
+    --color-disk-ok: color-mix(in srgb, var(--color-allow) 60%, var(--color-border));
+    --color-disk-warning: color-mix(in srgb, var(--color-warning) 70%, var(--color-border));
+    --color-disk-danger: var(--color-error);
+    --color-disk-track: var(--color-border);
+
+    /* === Toast tints === */
+    --color-toast-info-stripe: #60a5fa;
+    --color-toast-info-bg: color-mix(in srgb, #60a5fa 8%, var(--color-bg-secondary));
+    --color-toast-warn-stripe: var(--color-warning);
+    --color-toast-warn-bg: color-mix(in srgb, var(--color-warning) 8%, var(--color-bg-secondary));
+    --color-toast-error-bg: color-mix(in srgb, var(--color-error) 8%, var(--color-bg-secondary));
+    --color-toast-success-stripe: #22c55e;
+    --color-toast-success-bg: color-mix(in srgb, #22c55e 8%, var(--color-bg-secondary));
+
+    /* === Overlays === */
+    --color-overlay: color-mix(in srgb, black, transparent 50%);
+    --color-overlay-light: color-mix(in srgb, black, transparent 60%);
+    --color-overlay-heavy: color-mix(in srgb, black, transparent 40%);
+
+    /* === Hover tints === */
+    --color-tint-hover: color-mix(in srgb, white, transparent 94%);
+
+    /* Volume tints need more presence on dark backgrounds: a 10% mix against
+       `#1e1e1e` mostly vanishes. 15% gets the hue across without coloring
+       text. `prefers-contrast: more` below stacks on top for 25%. */
+    --pane-tint-bg-pct: 85%;
+    --pane-tint-fg-pct: 15%;
+
+    /* === Focus ring shadow === */
+    --shadow-focus-contrast: 0 0 0 4px color-mix(in srgb, white, transparent 92%);
+
+    /* === Selection (dark) === see light mode for primary/fallback rationale.
+       In dark mode we also paint a slightly darker bg on selected rows and a
+       faint hairline between consecutive selected rows; the tokens default
+       to transparent in light so they're effectively dark-mode-only. */
+    --color-selection-fg-primary: #ff4040;
+    --color-selection-fg-cursor: #ff8c8c;
+    --color-selection-fg-fallback: var(--color-text-primary);
+    --color-selection-bg: #141414;
+    --color-selection-border: rgba(255, 255, 255, 0.025);
+
+    /* Git portal: brighter teal in dark mode for readability against
+       the dark background. */
+    --color-git-portal: #4dd0e1;
+    --color-git-portal-text: #80deea;
+    --color-git-portal-subtle: color-mix(in oklch, var(--color-git-portal), transparent 85%);
+
+    /* === Striped rows (dark) ===
+       Faint white overlay (~4% alpha). Same translucent-on-tint
+       rationale as light mode: lets the pane tint show through. */
+    --color-bg-stripe: rgba(255, 255, 255, 0.04);
+
+    /* === Search Highlight === */
+    --color-highlight: rgba(255, 213, 100, 0.9);
+    --color-highlight-active: rgba(255, 150, 100, 0.9);
+
+    /* === Shadows (dark) === */
+    --shadow-sm: 0 1px 3px rgba(0, 0, 0, 0.3);
+    --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.35);
+    --shadow-lg: 0 16px 48px rgba(0, 0, 0, 0.5);
+
+    /* === Size tier colors: dark mode rainbow ===
+       Brighter hues than light mode so the 70% mix with the lighter
+       `--color-text-secondary` clears WCAG AA against every dark surface
+       (incl. the brownish composited `--color-warning-bg`, which is why tb
+       uses a brighter violet than the legacy `#aa44ff`). */
+    --color-size-bytes: color-mix(in srgb, var(--color-text-secondary) 70%, #44bb44);
+    --color-size-kb: color-mix(in srgb, var(--color-text-secondary) 70%, #f0c000);
+    --color-size-mb: color-mix(in srgb, var(--color-text-secondary) 70%, #ff8c00);
+    --color-size-gb: color-mix(in srgb, var(--color-text-secondary) 70%, #ff4444);
+    --color-size-tb: color-mix(in srgb, var(--color-text-secondary) 70%, #c060ff);
+
+    /* Date age palette: base (App) needs no override here; the color-mix
+       formula above pulls from `--color-accent` and `--color-text-secondary`,
+       which the dark mode block already redefined. Only Wilting carries its
+       own dark values (see the gated rule below). */
+  }
+
+  /* === Date age palette: Wilting (dark) ===
+     * Brighter values for legibility against `#1e1e1e`. Tuned for ≥ AA 4.5:1;
+     * verified by `scripts/check-a11y-contrast`. */
+  :root[data-date-colors='wilting'] {
+    --color-age-fresh: #5fd16a;
+    --color-age-recent: #a8d040;
+    --color-age-aging: #dcc24a;
+    --color-age-old: #d49858;
+  }
+
+  /* Old-WebKit fallback (dark mode). See the light-mode counterpart above for
+     the full rationale. The rainbow size palette is the most visible case: it
+     reaches *all* file lists once the user is in dark mode, so leaving it
+     unset on Safari 15.x renders the whole size column gray. */
+  @supports not (color: color-mix(in oklch, red, blue)) {
+    :root {
+      --color-accent-hover: #ffc81f;
+      --color-accent-subtle: rgba(255, 194, 6, 0.15);
+      --color-cursor-inactive: rgba(51, 51, 51, 0.4);
+      --color-cursor-active: rgba(255, 194, 6, 0.2);
+      --color-cursor-outline: rgba(255, 194, 6, 0.35);
+      --color-warning-bg-solid: #483d29;
+      --color-disk-ok: #588b5b;
+      --color-disk-warning: #bf892d;
+      --color-toast-info-bg: #1f2937;
+      --color-toast-warn-bg: #3a3429;
+      --color-toast-error-bg: #3a2c2b;
+      --color-toast-success-bg: #29362e;
+      --color-overlay: rgba(0, 0, 0, 0.5);
+      --color-overlay-light: rgba(0, 0, 0, 0.4);
+      --color-overlay-heavy: rgba(0, 0, 0, 0.6);
+      --color-tint-hover: rgba(255, 255, 255, 0.06);
+      --shadow-focus-contrast: 0 0 0 4px rgba(255, 255, 255, 0.08);
+      --color-git-portal-subtle: rgba(77, 208, 225, 0.15);
+      --color-size-bytes: #90b390;
+      --color-size-kb: #c3b57b;
+      --color-size-mb: #c8a57b;
+      --color-size-gb: #c89090;
+      --color-size-tb: #b598c8;
+    }
+  }
+
+  /* DEV-ONLY: mirrors the dark `@supports not (...)` block above for the
+     `VITE_CMDR_FORCE_OLD_WEBKIT=1` flag. Keep in sync with the block above. */
+  :root[data-force-old-webkit] {
+    --color-accent-hover: #ffc81f;
+    --color-accent-subtle: rgba(255, 194, 6, 0.15);
+    --color-cursor-inactive: rgba(51, 51, 51, 0.4);
+    --color-cursor-active: rgba(255, 194, 6, 0.2);
+    --color-cursor-outline: rgba(255, 194, 6, 0.35);
+    --color-warning-bg-solid: #483d29;
+    --color-disk-ok: #588b5b;
+    --color-disk-warning: #bf892d;
+    --color-toast-info-bg: #1f2937;
+    --color-toast-warn-bg: #3a3429;
+    --color-toast-error-bg: #3a2c2b;
+    --color-toast-success-bg: #29362e;
+    --color-overlay: rgba(0, 0, 0, 0.5);
+    --color-overlay-light: rgba(0, 0, 0, 0.4);
+    --color-overlay-heavy: rgba(0, 0, 0, 0.6);
+    --color-tint-hover: rgba(255, 255, 255, 0.06);
+    --shadow-focus-contrast: 0 0 0 4px rgba(255, 255, 255, 0.08);
+    --color-git-portal-subtle: rgba(77, 208, 225, 0.15);
+    --color-size-bytes: #90b390;
+    --color-size-kb: #c3b57b;
+    --color-size-mb: #c8a57b;
+    --color-size-gb: #c89090;
+    --color-size-tb: #b598c8;
+  }
+}
+
+/* Raise volume-tint intensity for users who request more contrast.
+   Light scheme: 10% → 15%. Dark scheme: 15% baseline (see dark block above)
+   → 25% (combined query below). */
+@media (prefers-contrast: more) {
+  :root {
+    --pane-tint-bg-pct: 85%;
+    --pane-tint-fg-pct: 15%;
+  }
+}
+
+/* Dark + more-contrast stacks on top of both prior blocks. Order matters:
+   this MUST come after both `prefers-color-scheme: dark` and
+   `prefers-contrast: more` for the cascade to land here. */
+@media (prefers-color-scheme: dark) and (prefers-contrast: more) {
+  :root {
+    --pane-tint-bg-pct: 75%;
+    --pane-tint-fg-pct: 25%;
+  }
+}
+
+/* Screen reader only: visually hidden but accessible to assistive technology */
+.sr-only {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  padding: 0;
+  margin: -1px;
+  overflow: hidden;
+  clip: rect(0, 0, 0, 0);
+  white-space: nowrap;
+  border-width: 0;
+}
+
+/* =============================================================================
+   Reset from https://github.com/filipelinhares/ress/blob/master/dist/ress.min.css with some stripping
+   ============================================================================= */
+
+@layer ress-reset {
+  html {
+    -webkit-text-size-adjust: 100%;
+    box-sizing: border-box;
+    tab-size: 4;
+    word-break: normal;
+  }
+
+  *,
+  :after,
+  :before {
+    background-repeat: no-repeat;
+    box-sizing: inherit;
+  }
+
+  :after,
+  :before {
+    text-decoration: inherit;
+    vertical-align: inherit;
+  }
+
+  * {
+    margin: 0;
+    padding: 0;
+  }
+
+  hr {
+    color: inherit;
+    height: 0;
+    overflow: visible;
+  }
+
+  details,
+  main {
+    display: block;
+  }
+
+  summary {
+    display: list-item;
+  }
+
+  abbr[title] {
+    border-bottom: none;
+    text-decoration: underline dotted;
+  }
+
+  a {
+    background-color: transparent;
+    cursor: default;
+  }
+
+  a:active,
+  a:hover {
+    outline-width: 0;
+  }
+
+  code,
+  kbd,
+  pre,
+  samp {
+    /* stylelint-disable-next-line declaration-property-value-disallowed-list -- CSS reset */
+    font-family: monospace, monospace;
+  }
+
+  pre {
+    /* stylelint-disable-next-line declaration-property-value-disallowed-list -- CSS reset */
+    font-size: 1em;
+  }
+
+  b,
+  strong {
+    font-weight: bolder;
+  }
+
+  sub,
+  sup {
+    font-size: 75%;
+    line-height: 0;
+    position: relative;
+    vertical-align: baseline;
+  }
+
+  sub {
+    bottom: -0.25em;
+  }
+
+  sup {
+    top: -0.5em;
+  }
+
+  table {
+    border-color: inherit;
+    text-indent: 0;
+  }
+
+  iframe {
+    border-style: none;
+  }
+
+  input {
+    border-radius: 0;
+  }
+
+  textarea {
+    overflow: auto;
+    resize: vertical;
+  }
+
+  button,
+  input,
+  optgroup,
+  select,
+  textarea {
+    font: inherit;
+  }
+
+  optgroup {
+    font-weight: 700;
+  }
+
+  button {
+    overflow: visible;
+  }
+
+  button,
+  select {
+    text-transform: none;
+  }
+
+  [role='button'],
+  [type='button'],
+  [type='reset'],
+  [type='submit'],
+  button {
+    cursor: default;
+  }
+
+  [type='reset'],
+  [type='submit'],
+  button,
+  html [type='button'] {
+    appearance: button;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    background-color: transparent;
+    border-style: none;
+  }
+
+  a:focus,
+  button:focus,
+  input:focus,
+  select:focus,
+  textarea:focus {
+    outline-width: 0;
+  }
+
+  progress {
+    vertical-align: baseline;
+  }
+}
+
+/* =============================================================================
+   Global Focus Styles
+   ============================================================================= */
+
+/* Consistent focus-visible outline for all interactive elements */
+button:focus-visible,
+a:focus-visible,
+[role='button']:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+
+/* =============================================================================
+   Global Styles
+   ============================================================================= */
+
+@layer typography {
+  ul,
+  ol,
+  dl {
+    list-style-position: inside;
+    padding-inline-start: 1lh;
+  }
+
+  h1,
+  h2,
+  h3,
+  h4,
+  h5,
+  h6 {
+    text-wrap: balance;
+  }
+
+  p {
+    text-wrap: pretty;
+    margin-block-start: var(--spacing-lg);
+    margin-block-end: var(--spacing-lg);
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    interpolate-size: allow-keywords;
+  }
+}
+
+/* Native-app-like base, scaled by user + system text size.
+ *
+ * `--font-scale` is the single compounded value (system Accessibility text
+ * size × user `appearance.textSize` slider). It's set on `:root` by
+ * `lib/text-size.svelte.ts` and defaults to 1 before that runs. At scale 1
+ * the base remains 16px so 1rem = 16px continues to hold; at other scales
+ * rem follows the user's preference instead of being a fixed pixel constant.
+ *
+ * This is intentional: we want macOS-native behavior, not web-browser
+ * font-size preferences. We only honor OS display scaling (Displays) and the
+ * Accessibility text-size signal, never WebKit's per-site font-size pref.
+ */
+html {
+  /* stylelint-disable-next-line declaration-property-value-disallowed-list -- base size, not a component value */
+  font-size: calc(16px * var(--font-scale));
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  overflow: hidden;
+  /* Both root elements stay transparent. The main window paints its bg
+     on `.page-wrapper` (see `(main)/+layout.svelte`); the settings window
+     paints `.settings-window` translucent so the macOS
+     `NSVisualEffectView` Sidebar material it sets up at window-creation
+     time shows through. Keeping `html` / `body` transparent means
+     neither painted layer has to fight an opaque root underneath. */
+  background-color: transparent;
+  color: var(--color-text-primary);
+  /* Disable text selection globally */
+  user-select: none;
+  -webkit-user-select: none;
+  /* Force default cursor everywhere */
+  cursor: default;
+}
+
+body {
+  display: flex;
+  flex-direction: column;
+}
+
+/* SvelteKit's production build strips inline styles from its mount target.
+ * Without this, the #app-root div defaults to display:block, breaking
+ * the body flex layout (content overflows instead of fitting the window). */
+#app-root {
+  display: contents;
+}
+
+/* Disable scroll bounce on all scrollable elements */
+* {
+  overscroll-behavior: none;
+}
+
+/* =============================================================================
+   Size tier color utility classes (used dynamically via class bindings)
+   ============================================================================= */
+
+.size-bytes {
+  color: var(--color-size-bytes);
+}
+
+.size-kb {
+  color: var(--color-size-kb);
+}
+
+.size-mb {
+  color: var(--color-size-mb);
+}
+
+.size-gb {
+  color: var(--color-size-gb);
+}
+
+.size-tb {
+  color: var(--color-size-tb);
+}
+
+/* =============================================================================
+   Date age tier color utility classes (used dynamically via class bindings)
+   ============================================================================= */
+
+.age-fresh {
+  color: var(--color-age-fresh);
+}
+
+.age-recent {
+  color: var(--color-age-recent);
+}
+
+.age-aging {
+  color: var(--color-age-aging);
+}
+
+.age-old {
+  color: var(--color-age-old);
+}
+
+/* =============================================================================
+   Spinner utility classes
+   ============================================================================= */
+
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.spinner {
+  display: inline-block;
+  flex-shrink: 0;
+  border-radius: 50%;
+  border-style: solid;
+  border-color: var(--color-border);
+  border-top-color: var(--color-accent);
+  animation: spin 0.8s linear infinite;
+}
+
+.spinner-sm {
+  width: 12px;
+  height: 12px;
+  border-width: 2px;
+}
+
+.spinner-md {
+  width: 24px;
+  height: 24px;
+  border-width: 2.5px;
+}
+
+.spinner-lg {
+  width: 32px;
+  height: 32px;
+  border-width: 2.5px;
+}
+
+/* =============================================================================
+   Tooltip styles (singleton element created by tooltip action)
+   ============================================================================= */
+
+.cmdr-tooltip {
+  position: fixed;
+  z-index: var(--z-tooltip);
+  pointer-events: none;
+  max-width: 320px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+
+  /* Apple-style frosted glass. Shared tokens with filter-chip popovers so both
+     surfaces stay visually identical. See `--color-bg-glass` definition above. */
+  background: var(--color-bg-glass);
+  -webkit-backdrop-filter: saturate(180%) blur(20px);
+  backdrop-filter: saturate(180%) blur(20px);
+  border: 0.5px solid var(--color-border-glass);
+  border-radius: var(--radius-sm);
+  box-shadow: var(--shadow-sm);
+
+  /* Typography */
+  font-size: var(--font-size-sm);
+  font-family: var(--font-system);
+  font-weight: 400;
+  line-height: 1.3;
+  color: var(--color-text-primary);
+  /* stylelint-disable-next-line declaration-property-value-disallowed-list */
+  padding: 3px 8px;
+
+  /* Entrance */
+  opacity: 0;
+  transform: translateY(2px);
+  transition:
+    opacity var(--transition-fast),
+    transform var(--transition-fast);
+}
+
+.cmdr-tooltip.visible {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+/* Keyboard shortcut badge inside tooltip */
+.cmdr-tooltip-kbd {
+  font-size: var(--font-size-xs);
+  font-family: var(--font-mono);
+  font-weight: 500;
+  line-height: 1;
+  color: var(--color-accent-text);
+  background: var(--color-accent-subtle);
+  /* stylelint-disable-next-line declaration-property-value-disallowed-list */
+  padding: 1px 4px;
+  border-radius: var(--radius-sm);
+  margin-left: var(--spacing-sm);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .cmdr-tooltip {
+    transition: opacity var(--transition-fast);
+    transform: none;
+  }
+
+  .cmdr-tooltip.visible {
+    transform: none;
+  }
+}

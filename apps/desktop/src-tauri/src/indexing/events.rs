@@ -1,0 +1,544 @@
+//! Tauri event payloads and response types for the indexing system.
+
+use std::sync::LazyLock;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use tauri::AppHandle;
+use tauri_specta::Event;
+
+use super::store::IndexStatus;
+
+// ── Event payloads (Rust -> Frontend) ────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, Event)]
+#[tauri_specta(event_name = "index-scan-started")]
+#[serde(rename_all = "camelCase")]
+pub struct IndexScanStartedEvent {
+    pub volume_id: String,
+    /// The previous completed scan's final entry count, the tier-1 (calibrated)
+    /// progress denominator. `None` on a first-ever scan (no prior calibration).
+    pub prior_total_entries: Option<u64>,
+    /// The previous completed scan's wall-clock duration, used to seed the tier-1
+    /// ETA before the sliding window has samples. `None` on a first-ever scan.
+    pub prior_scan_duration_ms: Option<u64>,
+    /// The scanned volume's used bytes at scan start, the tier-2 (rough, first-scan)
+    /// progress denominator. `None` when the space-info fetch failed.
+    pub volume_used_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, Event)]
+#[tauri_specta(event_name = "index-scan-progress")]
+#[serde(rename_all = "camelCase")]
+pub struct IndexScanProgressEvent {
+    pub volume_id: String,
+    pub entries_scanned: u64,
+    pub dirs_found: u64,
+    /// Resolved post-dedup physical bytes scanned so far, the tier-2 progress
+    /// numerator (apples-to-apples with `volume_used_bytes`).
+    pub bytes_scanned: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, Event)]
+#[tauri_specta(event_name = "index-scan-complete")]
+#[serde(rename_all = "camelCase")]
+pub struct IndexScanCompleteEvent {
+    pub volume_id: String,
+    pub total_entries: u64,
+    pub total_dirs: u64,
+    pub duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, Event)]
+#[tauri_specta(event_name = "index-dir-updated")]
+#[serde(rename_all = "camelCase")]
+pub struct IndexDirUpdatedEvent {
+    pub paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, Event)]
+#[tauri_specta(event_name = "index-replay-progress")]
+#[serde(rename_all = "camelCase")]
+pub struct IndexReplayProgressEvent {
+    pub volume_id: String,
+    pub events_processed: u64,
+    pub estimated_total: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, Event)]
+#[tauri_specta(event_name = "index-replay-complete")]
+#[serde(rename_all = "camelCase")]
+pub struct IndexReplayCompleteEvent {
+    pub volume_id: String,
+    pub duration_ms: u64,
+}
+
+/// Why a full rescan was triggered instead of incremental replay.
+/// Sent to the frontend as `index-rescan-notification` so the UI can show
+/// a transparent, user-friendly toast.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum RescanReason {
+    /// Event ID gap too large: app hasn't run for a long time.
+    StaleIndex,
+    /// FSEvents journal unavailable (gap detected during replay).
+    JournalGap,
+    /// Replay processed too many events (safety limit exceeded).
+    ReplayOverflow,
+    /// Too many MustScanSubDirs events during replay.
+    TooManySubdirRescans,
+    /// DriveWatcher failed to start for replay.
+    WatcherStartFailed,
+    /// Reconciler event buffer overflowed during scan.
+    ReconcilerBufferOverflow,
+    /// Previous scan didn't complete (app crashed or was force-quit).
+    IncompletePreviousScan,
+    /// FSEvents channel overflowed: events were dropped.
+    WatcherChannelOverflow,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, Event)]
+#[tauri_specta(event_name = "index-rescan-notification")]
+#[serde(rename_all = "camelCase")]
+pub struct IndexRescanNotificationEvent {
+    pub volume_id: String,
+    pub reason: RescanReason,
+    /// Human-readable details for logs (not shown to user directly).
+    pub details: String,
+}
+
+/// Emitted when a full-scan aggregation pass finishes and the UI can dismiss the
+/// progress overlay. Payloadless: it carries no data, only the signal.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, Event)]
+#[tauri_specta(event_name = "index-aggregation-complete")]
+pub struct IndexAggregationCompleteEvent;
+
+/// Emitted when the memory watchdog stops indexing to avoid a system crash.
+/// Drives a user-visible toast.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type, Event)]
+#[tauri_specta(event_name = "index-memory-warning")]
+#[serde(rename_all = "camelCase")]
+pub struct IndexMemoryWarningEvent {
+    pub resident_gb: u64,
+    /// What the watchdog did. Currently always `"stopped_indexing"`.
+    pub action: String,
+}
+
+/// Emit an `index-rescan-notification` event and log the reason at INFO level.
+pub(super) fn emit_rescan_notification(app: &AppHandle, volume_id: &str, reason: RescanReason, details: String) {
+    log::info!("Index rescan triggered ({reason:?}): {details}");
+    let _ = IndexRescanNotificationEvent {
+        volume_id: volume_id.to_string(),
+        reason,
+        details,
+    }
+    .emit(app);
+}
+
+// ── Activity phase tracking ──────────────────────────────────────────
+
+/// What the indexer is currently doing. More granular than `IndexPhase`
+/// (which tracks lifecycle: Disabled/Initializing/Running/ShuttingDown).
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "snake_case")]
+pub enum ActivityPhase {
+    /// Processing FSEvents journal replay on cold start.
+    Replaying,
+    /// Full volume scan in progress.
+    Scanning,
+    /// Computing directory size aggregates after scan.
+    Aggregating,
+    /// Replaying buffered watcher events after scan.
+    Reconciling,
+    /// Processing live filesystem events in real time.
+    Live,
+    /// Idle: indexing initialized but no active work.
+    Idle,
+}
+
+impl std::fmt::Display for ActivityPhase {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Replaying => write!(f, "Replaying"),
+            Self::Scanning => write!(f, "Scanning"),
+            Self::Aggregating => write!(f, "Aggregating"),
+            Self::Reconciling => write!(f, "Reconciling"),
+            Self::Live => write!(f, "Live"),
+            Self::Idle => write!(f, "Idle"),
+        }
+    }
+}
+
+/// A completed or in-progress phase in the indexing timeline.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct PhaseRecord {
+    pub phase: ActivityPhase,
+    /// HH:MM:SS.mmm format
+    pub started_at: String,
+    /// None = still in progress
+    pub duration_ms: Option<u64>,
+    /// Why we entered this phase (for example, "app launch, 7,284 pending FSEvents")
+    pub trigger: String,
+    /// Phase-specific stats: flat key-value pairs.
+    /// For example, {"raw_events": "7284", "unique_events": "3836", "dedup_pct": "47"}
+    pub stats: Vec<(String, String)>,
+}
+
+// ── Response types ───────────────────────────────────────────────────
+
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexStatusResponse {
+    pub initialized: bool,
+    pub scanning: bool,
+    pub entries_scanned: u64,
+    pub dirs_found: u64,
+    /// Resolved post-dedup physical bytes scanned so far (live), the tier-2
+    /// progress numerator. 0 when no scan is running. Rides the same
+    /// `scan_handle` snapshot as `entries_scanned`/`dirs_found`.
+    pub bytes_scanned: u64,
+    pub index_status: Option<IndexStatus>,
+    pub db_file_size: Option<u64>,
+    /// The scanned volume's used bytes at the current scan's start, the tier-2
+    /// (first-scan) progress denominator. Sourced from the stashed calibration,
+    /// so it's present only while a scan is running (and only when the space-info
+    /// fetch succeeded). Lets the FE backfill tier-2 progress after a mid-scan
+    /// window reload, where the `index-scan-started` event was missed.
+    pub volume_used_bytes: Option<u64>,
+}
+
+/// Extended debug status for the debug window. Includes live DB counts
+/// and MustScanSubDirs tracking.
+#[derive(Debug, Clone, Serialize, Deserialize, specta::Type)]
+#[serde(rename_all = "camelCase")]
+pub struct IndexDebugStatusResponse {
+    /// Base status (same as `get_index_status`)
+    #[serde(flatten)]
+    pub base: IndexStatusResponse,
+    /// Whether the filesystem watcher is active
+    pub watcher_active: bool,
+    /// Total live FS events received since indexing started
+    pub live_event_count: u64,
+    /// Total MustScanSubDirs events received
+    pub must_scan_count: u64,
+    /// Total MustScanSubDirs rescans completed
+    pub must_scan_rescans_completed: u64,
+    /// Live entry count from the DB
+    pub live_entry_count: Option<u64>,
+    /// Live directory count from the DB
+    pub live_dir_count: Option<u64>,
+    /// Directories that have dir_stats rows
+    pub dirs_with_stats: Option<u64>,
+    /// Recent MustScanSubDirs paths: (timestamp, path)
+    pub recent_must_scan_paths: Vec<(String, String)>,
+    /// Current activity phase
+    pub activity_phase: ActivityPhase,
+    /// When the current phase started (HH:MM:SS.mmm)
+    pub phase_started_at: String,
+    /// How long the current phase has been running (ms)
+    pub phase_duration_ms: u64,
+    /// Timeline of past and current phases
+    pub phase_history: Vec<PhaseRecord>,
+    /// Whether background verification is running concurrently with the current phase
+    pub verifying: bool,
+    /// Main DB file size (bytes), excluding WAL/SHM
+    pub db_main_size: Option<u64>,
+    /// WAL file size (bytes)
+    pub db_wal_size: Option<u64>,
+    /// Total SQLite pages allocated
+    pub db_page_count: Option<u64>,
+    /// SQLite freelist pages (unused space)
+    pub db_freelist_count: Option<u64>,
+}
+
+// ── Debug stats (shared atomics for the debug window) ────────────────
+
+/// Shared counters for MustScanSubDirs events and live FS events.
+/// Updated by event loops, read by the debug status IPC command.
+pub(crate) struct DebugStats {
+    pub(crate) must_scan_sub_dirs_count: AtomicU64,
+    pub(crate) must_scan_rescans_completed: AtomicU64,
+    pub(crate) live_event_count: AtomicU64,
+    pub(crate) watcher_active: AtomicBool,
+    /// Recent MustScanSubDirs paths: (timestamp, path). Ring buffer.
+    pub(crate) recent_must_scan_paths: std::sync::Mutex<Vec<(String, String)>>,
+    /// Timeline of indexing phases. Append-only, capped at 20 entries.
+    pub(crate) phase_history: std::sync::Mutex<Vec<PhaseRecord>>,
+    /// When the current phase started (for duration computation).
+    pub(crate) phase_started: std::sync::Mutex<Option<std::time::Instant>>,
+    /// Whether background verification is running concurrently.
+    pub(crate) verifying: AtomicBool,
+}
+
+impl DebugStats {
+    fn new() -> Self {
+        let now = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
+        Self {
+            must_scan_sub_dirs_count: AtomicU64::new(0),
+            must_scan_rescans_completed: AtomicU64::new(0),
+            live_event_count: AtomicU64::new(0),
+            watcher_active: AtomicBool::new(false),
+            recent_must_scan_paths: std::sync::Mutex::new(Vec::new()),
+            phase_history: std::sync::Mutex::new(vec![PhaseRecord {
+                phase: ActivityPhase::Idle,
+                started_at: now,
+                duration_ms: None,
+                trigger: "app launch".to_string(),
+                stats: Vec::new(),
+            }]),
+            phase_started: std::sync::Mutex::new(Some(std::time::Instant::now())),
+            verifying: AtomicBool::new(false),
+        }
+    }
+
+    pub(crate) fn record_must_scan(&self, path: &str) {
+        self.must_scan_sub_dirs_count.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut paths) = self.recent_must_scan_paths.lock() {
+            let now = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
+            paths.push((now, path.to_string()));
+            if paths.len() > 50 {
+                let excess = paths.len() - 50;
+                paths.drain(..excess);
+            }
+        }
+    }
+
+    pub(crate) fn record_rescan_completed(&self) {
+        self.must_scan_rescans_completed.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn reset(&self) {
+        self.must_scan_sub_dirs_count.store(0, Ordering::Relaxed);
+        self.must_scan_rescans_completed.store(0, Ordering::Relaxed);
+        self.live_event_count.store(0, Ordering::Relaxed);
+        self.watcher_active.store(false, Ordering::Relaxed);
+        if let Ok(mut paths) = self.recent_must_scan_paths.lock() {
+            paths.clear();
+        }
+        let now = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
+        if let Ok(mut history) = self.phase_history.lock() {
+            history.clear();
+            history.push(PhaseRecord {
+                phase: ActivityPhase::Idle,
+                started_at: now,
+                duration_ms: None,
+                trigger: "reset".to_string(),
+                stats: Vec::new(),
+            });
+        }
+        if let Ok(mut started) = self.phase_started.lock() {
+            *started = Some(std::time::Instant::now());
+        }
+        self.verifying.store(false, Ordering::Relaxed);
+    }
+
+    pub(crate) fn set_phase(&self, phase: ActivityPhase, trigger: &str) {
+        let now_formatted = chrono::Local::now().format("%H:%M:%S%.3f").to_string();
+        let now_instant = std::time::Instant::now();
+
+        if let Ok(mut history) = self.phase_history.lock() {
+            // Close the current (last) entry if it's still in progress
+            if let Some(last) = history.last_mut()
+                && last.duration_ms.is_none()
+                && let Ok(started) = self.phase_started.lock()
+                && let Some(start) = *started
+            {
+                last.duration_ms = Some(start.elapsed().as_millis() as u64);
+            }
+
+            // Append new phase
+            history.push(PhaseRecord {
+                phase,
+                started_at: now_formatted,
+                duration_ms: None,
+                trigger: trigger.to_string(),
+                stats: Vec::new(),
+            });
+
+            // Cap at 20 entries
+            if history.len() > 20 {
+                let excess = history.len() - 20;
+                history.drain(..excess);
+            }
+        }
+
+        if let Ok(mut started) = self.phase_started.lock() {
+            *started = Some(now_instant);
+        }
+    }
+
+    pub(crate) fn close_phase_with_stats(&self, stats: Vec<(&str, String)>) {
+        if let Ok(mut history) = self.phase_history.lock()
+            && let Some(last) = history.last_mut()
+        {
+            last.stats = stats.into_iter().map(|(k, v)| (k.to_string(), v)).collect();
+        }
+    }
+}
+
+pub(crate) static DEBUG_STATS: LazyLock<DebugStats> = LazyLock::new(DebugStats::new);
+
+#[cfg(test)]
+mod tests {
+    //! ActivityPhase transition tests.
+    //!
+    //! `DebugStats` is the journal the debug window reads. Transitions are
+    //! one-way appends (each `set_phase` closes the previous entry and pushes
+    //! a new one). This isn't a strict state machine, but it does encode a
+    //! pipeline order (`Replaying -> Live`, `Scanning -> Aggregating ->
+    //! Reconciling -> Live`) that the UI relies on for the timeline strip.
+    //!
+    //! We construct a fresh `DebugStats` per test (not the global) so tests
+    //! don't fight over the singleton.
+    use super::*;
+    use std::time::Duration;
+
+    fn last_phase(stats: &DebugStats) -> ActivityPhase {
+        let history = stats.phase_history.lock().expect("phase_history poisoned");
+        history
+            .last()
+            .expect("phase_history must always have an entry")
+            .phase
+            .clone()
+    }
+
+    fn nth_phase(stats: &DebugStats, n: usize) -> ActivityPhase {
+        let history = stats.phase_history.lock().expect("phase_history poisoned");
+        history.get(n).expect("phase_history index out of bounds").phase.clone()
+    }
+
+    fn history_len(stats: &DebugStats) -> usize {
+        stats.phase_history.lock().expect("phase_history poisoned").len()
+    }
+
+    #[test]
+    fn debug_stats_initial_phase_is_idle() {
+        let stats = DebugStats::new();
+        assert!(matches!(last_phase(&stats), ActivityPhase::Idle));
+    }
+
+    #[test]
+    fn set_phase_idle_to_replaying_transition() {
+        // Pins `manager.rs:184`: app launch with pending FSEvents.
+        let stats = DebugStats::new();
+        stats.set_phase(ActivityPhase::Replaying, "app launch, pending FSEvents");
+        assert!(matches!(last_phase(&stats), ActivityPhase::Replaying));
+    }
+
+    #[test]
+    fn set_phase_replaying_to_live_transition() {
+        // Pins `event_loop.rs:769`: post-replay handoff to live event processing.
+        let stats = DebugStats::new();
+        stats.set_phase(ActivityPhase::Replaying, "replay start");
+        stats.set_phase(ActivityPhase::Live, "replay complete");
+        assert!(matches!(last_phase(&stats), ActivityPhase::Live));
+    }
+
+    #[test]
+    fn set_phase_full_scan_pipeline_transitions() {
+        // Pins the documented scan pipeline order:
+        // Idle -> Scanning -> Aggregating -> Reconciling -> Live.
+        // The UI's timeline strip depends on this exact sequence.
+        let stats = DebugStats::new();
+        stats.set_phase(ActivityPhase::Scanning, "user-initiated scan");
+        stats.set_phase(ActivityPhase::Aggregating, "scan complete");
+        stats.set_phase(ActivityPhase::Reconciling, "aggregation complete");
+        stats.set_phase(ActivityPhase::Live, "reconciliation complete");
+
+        // Initial Idle + 4 transitions = 5 history entries.
+        assert_eq!(history_len(&stats), 5);
+        assert!(matches!(nth_phase(&stats, 0), ActivityPhase::Idle));
+        assert!(matches!(nth_phase(&stats, 1), ActivityPhase::Scanning));
+        assert!(matches!(nth_phase(&stats, 2), ActivityPhase::Aggregating));
+        assert!(matches!(nth_phase(&stats, 3), ActivityPhase::Reconciling));
+        assert!(matches!(nth_phase(&stats, 4), ActivityPhase::Live));
+    }
+
+    #[test]
+    fn set_phase_to_idle_on_shutdown_transition() {
+        // Pins `manager.rs:621,746`: any phase can be closed out to Idle
+        // when the indexer is stopped or shut down.
+        let stats = DebugStats::new();
+        stats.set_phase(ActivityPhase::Scanning, "user scan");
+        stats.set_phase(ActivityPhase::Idle, "shutdown");
+        assert!(matches!(last_phase(&stats), ActivityPhase::Idle));
+    }
+
+    #[test]
+    fn set_phase_closes_previous_entry_with_duration() {
+        // Pins the "close last entry's duration_ms before appending the new
+        // one" branch (events.rs:296–303). If this regresses, the timeline
+        // strip would show only the latest phase without elapsed times.
+        let stats = DebugStats::new();
+        stats.set_phase(ActivityPhase::Scanning, "scan");
+        // Sleep a tiny bit so the next set_phase computes a non-zero duration
+        // for the Scanning entry it just closed.
+        std::thread::sleep(Duration::from_millis(2));
+        stats.set_phase(ActivityPhase::Live, "live");
+
+        let history = stats.phase_history.lock().unwrap();
+        // Entry index 1 is Scanning; it should be closed (duration_ms = Some).
+        assert!(matches!(history[1].phase, ActivityPhase::Scanning));
+        assert!(
+            history[1].duration_ms.is_some(),
+            "previous phase must be closed with a duration when a new phase begins"
+        );
+        // The newest entry (Live) is still in progress.
+        assert!(history[2].duration_ms.is_none());
+    }
+
+    #[test]
+    fn set_phase_caps_history_at_20_entries() {
+        // Pins the ring-buffer cap (events.rs:315–318). 30 transitions in
+        // and we keep only the most recent 20, oldest dropped first.
+        let stats = DebugStats::new();
+        // The Idle initial entry counts toward the cap, so 30 more pushes
+        // means the cap drains the oldest entries (the initial Idle + early
+        // Scanning entries).
+        for i in 0..30 {
+            let phase = if i % 2 == 0 {
+                ActivityPhase::Scanning
+            } else {
+                ActivityPhase::Live
+            };
+            stats.set_phase(phase, "stress");
+        }
+        assert_eq!(history_len(&stats), 20);
+        // The newest entry (index 19) must be the last one pushed.
+        // i=29 is odd -> Live.
+        assert!(matches!(nth_phase(&stats, 19), ActivityPhase::Live));
+    }
+
+    #[test]
+    fn reset_collapses_history_to_a_single_idle_entry() {
+        // Pins `reset()` (events.rs:266): after a stop+restart, the timeline
+        // should start from a fresh Idle, not from the residual phases.
+        let stats = DebugStats::new();
+        stats.set_phase(ActivityPhase::Scanning, "scan");
+        stats.set_phase(ActivityPhase::Aggregating, "aggregate");
+        stats.reset();
+
+        assert_eq!(history_len(&stats), 1, "reset must collapse history");
+        assert!(matches!(last_phase(&stats), ActivityPhase::Idle));
+        // Counters must also be cleared.
+        assert_eq!(stats.must_scan_sub_dirs_count.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.live_event_count.load(Ordering::Relaxed), 0);
+        assert!(!stats.watcher_active.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn close_phase_with_stats_attaches_to_current_phase_only() {
+        // Pins `close_phase_with_stats`: attaches to the LAST entry, not to
+        // a closed historical one. If this regresses, scan-completion stats
+        // would land on the wrong phase or on no phase at all.
+        let stats = DebugStats::new();
+        stats.set_phase(ActivityPhase::Scanning, "scan");
+        stats.close_phase_with_stats(vec![("entries", "1234".to_string())]);
+
+        let history = stats.phase_history.lock().unwrap();
+        // index 0 = Idle (no stats), index 1 = Scanning (with stats).
+        assert!(history[0].stats.is_empty());
+        assert_eq!(history[1].stats, vec![("entries".to_string(), "1234".to_string())]);
+    }
+}

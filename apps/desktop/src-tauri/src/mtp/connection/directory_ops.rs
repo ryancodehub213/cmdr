@@ -1,0 +1,747 @@
+//! MTP directory listing and path resolution.
+
+use log::{debug, error, info};
+use mtp_rs::{CancelToken, ObjectHandle, StorageId};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tauri::AppHandle;
+use tauri_specta::Event;
+
+use super::cache::{CachedListing, LISTING_CACHE_TTL_SECS};
+use super::errors::MtpConnectionError;
+use super::{
+    DeviceEntry, MTP_TIMEOUT_SECS, MtpConnectionManager, MtpDeviceDisconnected, MtpDisconnectReason,
+    acquire_device_lock, convert_mtp_datetime, get_mtp_icon_id, map_mtp_error, normalize_mtp_path,
+};
+use crate::file_system::FileEntry;
+
+/// Global counter for generating unique request IDs for debugging.
+static REQUEST_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tracks concurrent list_directory calls for debugging lock contention.
+static CONCURRENT_LIST_CALLS: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// How often to call the progress callback (every N handles processed).
+const PROGRESS_INTERVAL: usize = 20;
+
+impl MtpConnectionManager {
+    /// Lists the contents of a directory on an MTP device.
+    ///
+    /// # Arguments
+    ///
+    /// * `device_id` - The connected device ID
+    /// * `storage_id` - The storage ID within the device
+    /// * `path` - Virtual path to list (for example, "/" or "/DCIM")
+    ///
+    /// # Returns
+    ///
+    /// A vector of FileEntry objects suitable for the file browser.
+    pub async fn list_directory(
+        &self,
+        device_id: &str,
+        storage_id: u32,
+        path: &str,
+    ) -> Result<Vec<FileEntry>, MtpConnectionError> {
+        self.list_directory_with_cancel(device_id, storage_id, path, None).await
+    }
+
+    /// Like [`list_directory`](Self::list_directory) but accepts a cooperative
+    /// cancel token. When the token flips, the in-flight per-handle
+    /// `GetObjectInfo` loop bails within one USB roundtrip with
+    /// `MtpConnectionError::Cancelled`. Use this from MTP write-op paths so
+    /// `OperationIntent::Stopped` cuts the wire activity, not just the loop
+    /// above it.
+    pub async fn list_directory_with_cancel(
+        &self,
+        device_id: &str,
+        storage_id: u32,
+        path: &str,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<FileEntry>, MtpConnectionError> {
+        use std::sync::atomic::Ordering;
+
+        // Generate unique request ID for tracing this call
+        let request_id = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let call_start = Instant::now();
+
+        // Track concurrent calls
+        let concurrent_before = CONCURRENT_LIST_CALLS.fetch_add(1, Ordering::Relaxed);
+        debug!(
+            "MTP list_directory [req#{}]: START device={}, storage={}, path={}, concurrent_calls={}",
+            request_id,
+            device_id,
+            storage_id,
+            path,
+            concurrent_before + 1
+        );
+
+        // Wrap the entire operation to ensure we decrement the counter on exit
+        let result = self
+            .list_directory_inner(request_id, device_id, storage_id, path, call_start, cancel)
+            .await;
+
+        let concurrent_after = CONCURRENT_LIST_CALLS.fetch_sub(1, Ordering::Relaxed);
+        debug!(
+            "MTP list_directory [req#{}]: END total_time={:?}, concurrent_calls_remaining={}",
+            request_id,
+            call_start.elapsed(),
+            concurrent_after - 1
+        );
+
+        result
+    }
+
+    /// Lists directory contents with a progress callback and an optional
+    /// cooperative cancel token.
+    ///
+    /// Same as `list_directory_with_cancel`, but calls `on_progress(fetched_count)`
+    /// periodically during the per-object metadata fetch phase so callers can
+    /// report incremental progress to the UI. The token is threaded into the
+    /// per-handle stream so a flipped flag aborts the USB roundtrip loop
+    /// within one roundtrip's latency.
+    ///
+    /// This is a separate method (not merged with `list_directory_with_cancel`)
+    /// because the `&dyn Fn(usize)` callback is not `Send`, and the non-progress
+    /// path must produce a `Send` future for use in Tauri commands and `tokio::spawn`.
+    pub async fn list_directory_with_progress_and_cancel(
+        &self,
+        device_id: &str,
+        storage_id: u32,
+        path: &str,
+        on_progress: &(dyn Fn(crate::file_system::volume::ListingProgress) + Sync),
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<FileEntry>, MtpConnectionError> {
+        use std::sync::atomic::Ordering;
+
+        let request_id = REQUEST_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let call_start = Instant::now();
+
+        let concurrent_before = CONCURRENT_LIST_CALLS.fetch_add(1, Ordering::Relaxed);
+        debug!(
+            "MTP list_directory_with_progress [req#{}]: START device={}, storage={}, path={}, concurrent_calls={}",
+            request_id,
+            device_id,
+            storage_id,
+            path,
+            concurrent_before + 1
+        );
+
+        let result = self
+            .list_directory_inner_with_progress(
+                request_id,
+                device_id,
+                storage_id,
+                path,
+                call_start,
+                on_progress,
+                cancel,
+            )
+            .await;
+
+        let concurrent_after = CONCURRENT_LIST_CALLS.fetch_sub(1, Ordering::Relaxed);
+        debug!(
+            "MTP list_directory_with_progress [req#{}]: END total_time={:?}, concurrent_calls_remaining={}",
+            request_id,
+            call_start.elapsed(),
+            concurrent_after - 1
+        );
+
+        result
+    }
+
+    /// Inner implementation of list_directory with detailed phase logging.
+    ///
+    /// Uses `storage.list_objects()` which blocks until all objects are fetched.
+    /// This produces a `Send` future, which is required by Tauri commands and `tokio::spawn`.
+    async fn list_directory_inner(
+        &self,
+        request_id: u64,
+        device_id: &str,
+        storage_id: u32,
+        path: &str,
+        call_start: Instant,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<FileEntry>, MtpConnectionError> {
+        // Normalize the path for building child paths
+        let parent_path = normalize_mtp_path(path);
+
+        // Check listing cache first
+        let cache_check_start = Instant::now();
+        {
+            let devices = self.devices.lock().await;
+            if let Some(entry) = devices.get(device_id)
+                && let Ok(cache_map) = entry.listing_cache.read()
+                && let Some(storage_cache) = cache_map.get(&storage_id)
+                && let Some(cached) = storage_cache.listings.get(&parent_path)
+            {
+                // Check if cache is still valid (within TTL)
+                if cached.cached_at.elapsed().as_secs() < LISTING_CACHE_TTL_SECS {
+                    debug!(
+                        "MTP list_directory [req#{}]: cache HIT, returning {} entries, cache_check_time={:?}, elapsed_since_start={:?}",
+                        request_id,
+                        cached.entries.len(),
+                        cache_check_start.elapsed(),
+                        call_start.elapsed()
+                    );
+                    return Ok(cached.entries.clone());
+                } else {
+                    debug!(
+                        "MTP list_directory [req#{}]: cache STALE (age={}s > TTL={}s)",
+                        request_id,
+                        cached.cached_at.elapsed().as_secs(),
+                        LISTING_CACHE_TTL_SECS
+                    );
+                }
+            } else {
+                debug!("MTP list_directory [req#{}]: cache MISS for path={}", request_id, path);
+            }
+        }
+        debug!(
+            "MTP list_directory [req#{}]: cache check complete, time={:?}",
+            request_id,
+            cache_check_start.elapsed()
+        );
+
+        // Get the device and resolve path to handle
+        let path_resolve_start = Instant::now();
+        debug!(
+            "MTP list_directory [req#{}]: acquiring devices registry lock...",
+            request_id
+        );
+        let (device_arc, parent_handle) = {
+            let devices = self.devices.lock().await;
+            debug!(
+                "MTP list_directory [req#{}]: got devices registry lock in {:?}, looking up device...",
+                request_id,
+                path_resolve_start.elapsed()
+            );
+            let entry = devices.get(device_id).ok_or_else(|| MtpConnectionError::NotConnected {
+                device_id: device_id.to_string(),
+            })?;
+
+            // Resolve path to parent handle
+            debug!("MTP list_directory [req#{}]: resolving path to handle...", request_id);
+            let parent_handle = self.resolve_path_to_handle(entry, storage_id, path)?;
+            debug!(
+                "MTP list_directory [req#{}]: resolved to handle {:?} in {:?}",
+                request_id,
+                parent_handle,
+                path_resolve_start.elapsed()
+            );
+
+            (Arc::clone(&entry.device), parent_handle)
+        };
+        debug!(
+            "MTP list_directory [req#{}]: path resolution complete, total_time={:?}",
+            request_id,
+            path_resolve_start.elapsed()
+        );
+
+        // List directory contents (async operation)
+        let device_lock_start = Instant::now();
+        debug!(
+            "MTP list_directory [req#{}]: waiting to acquire device USB lock...",
+            request_id
+        );
+        let device =
+            acquire_device_lock(&device_arc, device_id, &format!("list_directory[req#{}]", request_id)).await?;
+        let device_lock_acquired_at = Instant::now();
+        debug!(
+            "MTP list_directory [req#{}]: acquired device USB lock after {:?} wait, getting storage...",
+            request_id,
+            device_lock_start.elapsed()
+        );
+
+        // Get the storage object
+        let usb_io_start = Instant::now();
+        let storage = tokio::time::timeout(
+            Duration::from_secs(MTP_TIMEOUT_SECS),
+            device.storage(StorageId(storage_id)),
+        )
+        .await
+        .map_err(|_| MtpConnectionError::Timeout {
+            device_id: device_id.to_string(),
+        })?
+        .map_err(|e| map_mtp_error(e, device_id))?;
+        debug!(
+            "MTP list_directory [req#{}]: got storage object in {:?}",
+            request_id,
+            usb_io_start.elapsed()
+        );
+
+        // Use list_objects which returns Vec<ObjectInfo> directly
+        let parent_opt = if parent_handle == ObjectHandle::ROOT {
+            None
+        } else {
+            Some(parent_handle)
+        };
+
+        let list_objects_start = Instant::now();
+        debug!(
+            "MTP list_directory [req#{}]: calling list_objects (parent={:?}, cancel={})...",
+            request_id,
+            parent_opt,
+            cancel.is_some()
+        );
+        let object_infos = match tokio::time::timeout(
+            Duration::from_secs(MTP_TIMEOUT_SECS),
+            storage.list_objects_with_cancel(parent_opt, cancel),
+        )
+        .await
+        {
+            Ok(Ok(infos)) => infos,
+            Ok(Err(e)) => {
+                let mapped_err = map_mtp_error(e, device_id);
+                error!(
+                    "MTP list_directory [req#{}]: list_objects failed after {:?}: {:?}",
+                    request_id,
+                    list_objects_start.elapsed(),
+                    mapped_err
+                );
+                return Err(mapped_err);
+            }
+            Err(_) => {
+                error!(
+                    "MTP list_directory [req#{}]: list_objects timed out after {:?}",
+                    request_id,
+                    list_objects_start.elapsed()
+                );
+                return Err(MtpConnectionError::Timeout {
+                    device_id: device_id.to_string(),
+                });
+            }
+        };
+
+        debug!(
+            "MTP list_directory [req#{}]: list_objects returned {} objects in {:?}, total USB I/O time={:?}",
+            request_id,
+            object_infos.len(),
+            list_objects_start.elapsed(),
+            usb_io_start.elapsed()
+        );
+
+        let (entries, cache_updates) = convert_object_infos(&parent_path, &object_infos);
+
+        // Release device lock before updating cache
+        drop(storage);
+        drop(device);
+        let lock_held_duration = device_lock_acquired_at.elapsed();
+        debug!(
+            "MTP list_directory [req#{}]: released device USB lock after holding for {:?}",
+            request_id, lock_held_duration
+        );
+
+        let entries = self
+            .finalize_listing(
+                request_id,
+                device_id,
+                storage_id,
+                parent_path,
+                entries,
+                cache_updates,
+                call_start,
+            )
+            .await;
+        Ok(entries)
+    }
+
+    /// Inner implementation with progress callback.
+    ///
+    /// Uses `list_objects_stream()` to get the handle count upfront, then fetches
+    /// metadata per handle with periodic progress callbacks. This gives the UI
+    /// incremental feedback during MTP folder navigation.
+    ///
+    /// Only called from `block_on` (sync Volume trait), so no `Send` requirement.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper that mirrors `list_directory_inner` with the extra progress callback; grouping into a struct would obscure the call-trace request_id logging"
+    )]
+    async fn list_directory_inner_with_progress(
+        &self,
+        request_id: u64,
+        device_id: &str,
+        storage_id: u32,
+        path: &str,
+        call_start: Instant,
+        on_progress: &(dyn Fn(crate::file_system::volume::ListingProgress) + Sync),
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<FileEntry>, MtpConnectionError> {
+        let parent_path = normalize_mtp_path(path);
+
+        // Check listing cache first
+        {
+            let devices = self.devices.lock().await;
+            if let Some(entry) = devices.get(device_id)
+                && let Ok(cache_map) = entry.listing_cache.read()
+                && let Some(storage_cache) = cache_map.get(&storage_id)
+                && let Some(cached) = storage_cache.listings.get(&parent_path)
+                && cached.cached_at.elapsed().as_secs() < LISTING_CACHE_TTL_SECS
+            {
+                debug!(
+                    "MTP list_directory_with_progress [req#{}]: cache HIT, returning {} entries",
+                    request_id,
+                    cached.entries.len()
+                );
+                return Ok(cached.entries.clone());
+            }
+        }
+
+        // Get the device and resolve path to handle
+        let (device_arc, parent_handle) = {
+            let devices = self.devices.lock().await;
+            let entry = devices.get(device_id).ok_or_else(|| MtpConnectionError::NotConnected {
+                device_id: device_id.to_string(),
+            })?;
+            let parent_handle = self.resolve_path_to_handle(entry, storage_id, path)?;
+            (Arc::clone(&entry.device), parent_handle)
+        };
+
+        // Acquire device USB lock
+        let device = acquire_device_lock(
+            &device_arc,
+            device_id,
+            &format!("list_directory_progress[req#{}]", request_id),
+        )
+        .await?;
+
+        // Get storage
+        let usb_io_start = Instant::now();
+        let storage = tokio::time::timeout(
+            Duration::from_secs(MTP_TIMEOUT_SECS),
+            device.storage(StorageId(storage_id)),
+        )
+        .await
+        .map_err(|_| MtpConnectionError::Timeout {
+            device_id: device_id.to_string(),
+        })?
+        .map_err(|e| map_mtp_error(e, device_id))?;
+
+        let parent_opt = if parent_handle == ObjectHandle::ROOT {
+            None
+        } else {
+            Some(parent_handle)
+        };
+
+        // Get streaming listing (fast: single USB transaction for GetObjectHandles).
+        // The cancel token threads into the per-handle GetObjectInfo loop below.
+        let mut listing = tokio::time::timeout(
+            Duration::from_secs(MTP_TIMEOUT_SECS),
+            storage.list_objects_stream_with_cancel(parent_opt, cancel),
+        )
+        .await
+        .map_err(|_| MtpConnectionError::Timeout {
+            device_id: device_id.to_string(),
+        })?
+        .map_err(|e| map_mtp_error(e, device_id))?;
+
+        let total = listing.total();
+        debug!(
+            "MTP list_directory_with_progress [req#{}]: got {} handles in {:?}",
+            request_id,
+            total,
+            usb_io_start.elapsed()
+        );
+
+        // Fetch metadata per handle with progress reporting
+        let metadata_start = Instant::now();
+        let mut entries = Vec::with_capacity(total);
+        let mut cache_updates: Vec<(PathBuf, ObjectHandle)> = Vec::new();
+        // Running tally for the progress callback. Tracked separately from
+        // `entries.len()` so dirs / file-bytes / file-count are all available
+        // to the FE mid-stream (the Volume trait progress callback takes a
+        // `ListingProgress` carrying all three).
+        let mut tally = crate::file_system::volume::ListingProgress::default();
+
+        while let Some(result) = listing.next().await {
+            let info = match result {
+                Ok(info) => info,
+                Err(e) => {
+                    debug!(
+                        "MTP list_directory_with_progress [req#{}]: skipping handle at index {}: {:?}",
+                        request_id,
+                        listing.fetched(),
+                        e
+                    );
+                    continue;
+                }
+            };
+
+            let is_dir = info.format == mtp_rs::ptp::ObjectFormatCode::Association;
+            let child_path = parent_path.join(&info.filename);
+
+            cache_updates.push((child_path.clone(), info.handle));
+
+            entries.push(FileEntry {
+                size: if is_dir { None } else { Some(info.size) },
+                modified_at: info.modified.map(convert_mtp_datetime),
+                created_at: info.created.map(convert_mtp_datetime),
+                permissions: if is_dir { 0o755 } else { 0o644 },
+                icon_id: get_mtp_icon_id(is_dir, &info.filename),
+                extended_metadata_loaded: true,
+                ..FileEntry::new(
+                    info.filename.clone(),
+                    child_path.to_string_lossy().to_string(),
+                    is_dir,
+                    false,
+                )
+            });
+
+            if is_dir {
+                tally.dirs += 1;
+            } else {
+                tally.files += 1;
+                tally.bytes += info.size;
+            }
+
+            // Report progress periodically
+            let fetched = listing.fetched();
+            if fetched % PROGRESS_INTERVAL == 0 || fetched == total {
+                on_progress(tally);
+            }
+        }
+
+        debug!(
+            "MTP list_directory_with_progress [req#{}]: fetched {} objects ({} after filtering) in {:?}, USB I/O={:?}",
+            request_id,
+            total,
+            entries.len(),
+            metadata_start.elapsed(),
+            usb_io_start.elapsed()
+        );
+
+        // Release device lock before cache updates
+        drop(storage);
+        drop(device);
+
+        let entries = self
+            .finalize_listing(
+                request_id,
+                device_id,
+                storage_id,
+                parent_path,
+                entries,
+                cache_updates,
+                call_start,
+            )
+            .await;
+        Ok(entries)
+    }
+
+    /// Update caches and sort entries after listing completes.
+    #[allow(
+        clippy::too_many_arguments,
+        reason = "internal helper, grouping into a struct would add complexity"
+    )]
+    async fn finalize_listing(
+        &self,
+        request_id: u64,
+        device_id: &str,
+        storage_id: u32,
+        parent_path: PathBuf,
+        mut entries: Vec<FileEntry>,
+        cache_updates: Vec<(PathBuf, ObjectHandle)>,
+        call_start: Instant,
+    ) -> Vec<FileEntry> {
+        // Update path cache
+        let cache_update_start = Instant::now();
+        {
+            let devices = self.devices.lock().await;
+            if let Some(entry) = devices.get(device_id)
+                && let Ok(mut cache_map) = entry.path_cache.write()
+            {
+                let storage_cache = cache_map.entry(storage_id).or_default();
+                for (path, handle) in cache_updates {
+                    storage_cache.path_to_handle.insert(path, handle);
+                }
+            }
+        }
+
+        // Sort: directories first, then files, both alphabetically
+        entries.sort_by(|a, b| match (a.is_directory, b.is_directory) {
+            (true, false) => std::cmp::Ordering::Less,
+            (false, true) => std::cmp::Ordering::Greater,
+            _ => a.name.to_lowercase().cmp(&b.name.to_lowercase()),
+        });
+
+        // Store in listing cache
+        {
+            let devices = self.devices.lock().await;
+            if let Some(entry) = devices.get(device_id)
+                && let Ok(mut cache_map) = entry.listing_cache.write()
+            {
+                let storage_cache = cache_map.entry(storage_id).or_default();
+                storage_cache.listings.insert(
+                    parent_path,
+                    CachedListing {
+                        entries: entries.clone(),
+                        cached_at: Instant::now(),
+                    },
+                );
+            }
+        }
+        debug!(
+            "MTP list_directory [req#{}]: cache update complete in {:?}",
+            request_id,
+            cache_update_start.elapsed()
+        );
+
+        debug!(
+            "MTP list_directory [req#{}]: returning {} entries, total_time={:?}",
+            request_id,
+            entries.len(),
+            call_start.elapsed()
+        );
+
+        entries
+    }
+
+    /// Clears all listing caches for all connected devices. Call after rescan
+    /// to ensure stale cached listings don't mask changes to the object tree.
+    #[allow(dead_code, reason = "used by rescan_virtual_mtp (virtual-mtp feature)")]
+    pub async fn clear_all_listing_caches(&self) {
+        let devices = self.devices.lock().await;
+        for (device_id, entry) in devices.iter() {
+            if let Ok(mut cache_map) = entry.listing_cache.write() {
+                let count: usize = cache_map.values().map(|sc| sc.listings.len()).sum();
+                cache_map.clear();
+                if count > 0 {
+                    debug!("Cleared {} listing cache entries for device {}", count, device_id);
+                }
+            }
+        }
+    }
+
+    /// Invalidates the listing cache for a specific directory.
+    /// Call this after any operation that modifies the directory contents.
+    pub(super) async fn invalidate_listing_cache(&self, device_id: &str, storage_id: u32, dir_path: &Path) {
+        let devices = self.devices.lock().await;
+        if let Some(entry) = devices.get(device_id)
+            && let Ok(mut cache_map) = entry.listing_cache.write()
+            && let Some(storage_cache) = cache_map.get_mut(&storage_id)
+            && storage_cache.listings.remove(dir_path).is_some()
+        {
+            debug!(
+                "Invalidated listing cache for {} on device {}",
+                dir_path.display(),
+                device_id
+            );
+        }
+    }
+
+    /// Resolves a virtual path to an MTP object handle.
+    pub(super) fn resolve_path_to_handle(
+        &self,
+        entry: &DeviceEntry,
+        storage_id: u32,
+        path: &str,
+    ) -> Result<ObjectHandle, MtpConnectionError> {
+        let path = normalize_mtp_path(path);
+
+        // Root is always ObjectHandle::ROOT
+        if path.as_os_str() == "/" || path.as_os_str().is_empty() {
+            return Ok(ObjectHandle::ROOT);
+        }
+
+        // Check cache
+        if let Ok(cache_map) = entry.path_cache.read()
+            && let Some(storage_cache) = cache_map.get(&storage_id)
+            && let Some(handle) = storage_cache.path_to_handle.get(&path)
+        {
+            return Ok(*handle);
+        }
+
+        // Path not in cache: only paths that have been listed (browsed) are cached
+        Err(MtpConnectionError::Other {
+            device_id: entry.info.id.clone(),
+            message: format!(
+                "Path not in cache: {}. Navigate through parent directories first.",
+                path.display()
+            ),
+        })
+    }
+
+    /// Handles a device disconnection (called when we detect the device was unplugged).
+    ///
+    /// This cleans up the devices registry and emits a disconnection event.
+    /// Called from the event loop when MTP reports a disconnect, ensuring that
+    /// subsequent reconnection attempts don't fail with "already connected".
+    pub(super) async fn handle_device_disconnected(&self, device_id: &str, app: Option<&AppHandle>) {
+        debug!(
+            "handle_device_disconnected: cleaning up device {} from registry",
+            device_id
+        );
+
+        let removed = {
+            let mut devices = self.devices.lock().await;
+            let was_present = devices.remove(device_id).is_some();
+            debug!(
+                "handle_device_disconnected: device {} was {} in registry, {} devices remaining",
+                device_id,
+                if was_present { "found" } else { "NOT found" },
+                devices.len()
+            );
+            was_present
+        };
+
+        // Stop the event loop for this device
+        self.stop_event_loop(device_id);
+
+        if removed {
+            info!("MTP device disconnected and removed from registry: {}", device_id);
+
+            if let Some(app) = app {
+                let _ = MtpDeviceDisconnected {
+                    device_id: device_id.to_string(),
+                    reason: MtpDisconnectReason::Removed,
+                }
+                .emit(app);
+                debug!(
+                    "handle_device_disconnected: emitted mtp-device-disconnected event for {}",
+                    device_id
+                );
+            }
+
+            // Broadcast updated volume list (MTP volume removed)
+            crate::volume_broadcast::emit_volumes_changed();
+        } else {
+            debug!(
+                "handle_device_disconnected: device {} was not in registry (already cleaned up?)",
+                device_id
+            );
+        }
+    }
+}
+
+/// Converts a list of `ObjectInfo` into `FileEntry` values and path-to-handle cache updates.
+fn convert_object_infos(
+    parent_path: &Path,
+    object_infos: &[mtp_rs::ptp::ObjectInfo],
+) -> (Vec<FileEntry>, Vec<(PathBuf, ObjectHandle)>) {
+    let mut entries = Vec::with_capacity(object_infos.len());
+    let mut cache_updates = Vec::with_capacity(object_infos.len());
+
+    for info in object_infos {
+        let is_dir = info.format == mtp_rs::ptp::ObjectFormatCode::Association;
+        let child_path = parent_path.join(&info.filename);
+
+        cache_updates.push((child_path.clone(), info.handle));
+
+        entries.push(FileEntry {
+            size: if is_dir { None } else { Some(info.size) },
+            modified_at: info.modified.map(convert_mtp_datetime),
+            created_at: info.created.map(convert_mtp_datetime),
+            permissions: if is_dir { 0o755 } else { 0o644 },
+            icon_id: get_mtp_icon_id(is_dir, &info.filename),
+            extended_metadata_loaded: true,
+            ..FileEntry::new(
+                info.filename.clone(),
+                child_path.to_string_lossy().to_string(),
+                is_dir,
+                false,
+            )
+        });
+    }
+
+    (entries, cache_updates)
+}

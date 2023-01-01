@@ -1,0 +1,488 @@
+import { SvelteMap } from 'svelte/reactivity'
+import { viewerGetLines, isIpcError } from '$lib/tauri-commands'
+import { getAppLogger } from '$lib/logging/logger'
+import { createLineHeightMap, getLineHeight } from './viewer-line-heights.svelte'
+import { onDebouncedScaleChange } from '$lib/text-size.svelte'
+import { pluralize } from '$lib/utils/pluralize'
+
+const log = getAppLogger('viewer')
+
+const BUFFER_LINES = 50
+const FETCH_BATCH = 500
+// WebKit caps element height at ~2^25 px (33.5M). Stay well below to avoid scroll cutoff.
+const MAX_SCROLL_HEIGHT = 30_000_000
+const FETCH_DEBOUNCE_MS = 100
+
+interface ScrollDeps {
+  getSessionId: () => string
+  getTotalLines: () => number | null
+  setTotalLines: (v: number) => void
+  getEstimatedLines: () => number
+  getBackendType: () => 'fullLoad' | 'byteSeek' | 'lineIndex'
+  onTimeoutError: () => void
+  getAllLines: () => string[] | null
+  getTextWidth: () => number
+}
+
+export { getLineHeight, MAX_SCROLL_HEIGHT }
+
+export function createViewerScroll(deps: ScrollDeps) {
+  const lineCache = new SvelteMap<number, string>()
+  const heightMap = createLineHeightMap()
+
+  let scrollTop = $state(0)
+  let viewportHeight = $state(600)
+  let contentRef: HTMLDivElement | undefined = $state()
+  let containerRef: HTMLElement | undefined = $state()
+  let linesContainerRef: HTMLDivElement | undefined = $state()
+
+  let contentWidth = $state(0)
+
+  let wordWrap = $state(false)
+  let avgWrappedLineHeight = $state(getLineHeight())
+  // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition -- wordWrap is reactive $state
+  const effectiveLineHeight = $derived(wordWrap ? avgWrappedLineHeight : getLineHeight())
+
+  let fetchDebounceTimer: ReturnType<typeof setTimeout> | undefined
+  let currentFetchId = 0
+
+  function estimatedTotalLines(): number {
+    const totalLines = deps.getTotalLines()
+    if (totalLines !== null) return totalLines
+    return deps.getEstimatedLines()
+  }
+
+  const scrollScale = $derived.by(() => {
+    const totalHeight = heightMap.ready ? heightMap.getTotalHeight() : estimatedTotalLines() * effectiveLineHeight
+    return totalHeight > MAX_SCROLL_HEIGHT ? MAX_SCROLL_HEIGHT / totalHeight : 1
+  })
+  const scrollLineHeight = $derived(effectiveLineHeight * scrollScale)
+
+  const visibleFrom = $derived.by(() => {
+    if (heightMap.ready) {
+      const unscaledY = scrollScale < 1 ? scrollTop / scrollScale : scrollTop
+      return Math.max(0, heightMap.getLineAtPosition(unscaledY) - BUFFER_LINES)
+    }
+    return Math.max(0, Math.floor(scrollTop / scrollLineHeight) - BUFFER_LINES)
+  })
+
+  const visibleTo = $derived.by(() => {
+    if (heightMap.ready) {
+      const unscaledY = scrollScale < 1 ? (scrollTop + viewportHeight) / scrollScale : scrollTop + viewportHeight
+      return Math.min(estimatedTotalLines(), heightMap.getLineAtPosition(unscaledY) + BUFFER_LINES)
+    }
+    return Math.min(estimatedTotalLines(), Math.ceil((scrollTop + viewportHeight) / scrollLineHeight) + BUFFER_LINES)
+  })
+
+  const spacerHeight = $derived(
+    heightMap.ready ? heightMap.getTotalHeight() * scrollScale : estimatedTotalLines() * scrollLineHeight,
+  )
+
+  const linesOffset = $derived(
+    heightMap.ready ? heightMap.getLineTop(visibleFrom) * scrollScale : visibleFrom * scrollLineHeight,
+  )
+
+  const visibleLines = $derived(getVisibleLines())
+  const gutterWidth = $derived(String(estimatedTotalLines()).length)
+
+  function getVisibleLines(): Array<{ lineNumber: number; text: string }> {
+    const result: Array<{ lineNumber: number; text: string }> = []
+    const end = Math.min(visibleTo, estimatedTotalLines())
+    for (let i = visibleFrom; i < end; i++) {
+      result.push({ lineNumber: i, text: lineCache.get(i) ?? '' })
+    }
+    return result
+  }
+
+  /** Returns the scaled Y offset for line n. Used by search for scroll-to-match. */
+  function getLineTop(n: number): number {
+    if (heightMap.ready) {
+      return heightMap.getLineTop(n) * scrollScale
+    }
+    return n * scrollLineHeight
+  }
+
+  /** Returns the line at the current viewport top, using the height map (not the DOM buffer). */
+  function getAnchorLine(): number {
+    const unscaledY = scrollScale < 1 ? scrollTop / scrollScale : scrollTop
+    return heightMap.getLineAtPosition(unscaledY)
+  }
+
+  function needsFetch(from: number, to: number): boolean {
+    const samplesToCheck = [from, Math.floor((from + to) / 2), to - 1]
+    for (const line of samplesToCheck) {
+      if (line >= 0 && !lineCache.has(line)) {
+        return true
+      }
+    }
+    return false
+  }
+
+  function scheduleFetch(from: number, to: number) {
+    if (fetchDebounceTimer) {
+      clearTimeout(fetchDebounceTimer)
+    }
+    fetchDebounceTimer = setTimeout(() => {
+      void fetchLines(from, to)
+    }, FETCH_DEBOUNCE_MS)
+  }
+
+  function updateTotalLines(newTotal: number) {
+    const oldEstimate = estimatedTotalLines()
+    if (!contentRef || oldEstimate === 0 || newTotal === oldEstimate) {
+      deps.setTotalLines(newTotal)
+      return
+    }
+    const oldHeight = Math.min(oldEstimate * effectiveLineHeight, MAX_SCROLL_HEIGHT)
+    const scrollFraction = contentRef.scrollTop / oldHeight
+    log.debug('totalLines changed: {oldEstimate} -> {newTotal}, preserving scroll fraction {fraction}', {
+      oldEstimate,
+      newTotal,
+      fraction: scrollFraction.toFixed(3),
+    })
+    deps.setTotalLines(newTotal)
+    const newHeight = Math.min(newTotal * effectiveLineHeight, MAX_SCROLL_HEIGHT)
+    const newScrollTop = Math.round(scrollFraction * newHeight)
+    const ref = contentRef
+    requestAnimationFrame(() => {
+      ref.scrollTop = newScrollTop
+    })
+  }
+
+  async function fetchLines(from: number, to: number) {
+    const sessionId = deps.getSessionId()
+    if (!sessionId) return
+
+    const fetchId = ++currentFetchId
+
+    try {
+      const fetchFrom = Math.max(0, from - BUFFER_LINES)
+      const fetchCount = Math.min(FETCH_BATCH, to - fetchFrom + BUFFER_LINES * 2)
+
+      const totalLines = deps.getTotalLines()
+      const supportsLineSeek = totalLines !== null
+      const seekType = supportsLineSeek ? 'line' : 'fraction'
+      const seekValue = supportsLineSeek ? fetchFrom : fetchFrom / estimatedTotalLines()
+
+      log.debug('fetchLines[{fetchId}]: requesting {seekType}={seekValue} count={fetchCount}', {
+        fetchId,
+        seekType,
+        seekValue,
+        fetchCount,
+      })
+
+      const chunk = await viewerGetLines(sessionId, seekType, seekValue, fetchCount)
+
+      if (fetchId !== currentFetchId) {
+        log.debug('fetchLines[{fetchId}]: discarding stale response (current={currentFetchId})', {
+          fetchId,
+          currentFetchId,
+        })
+        return
+      }
+
+      const cacheStartLine = seekType === 'fraction' ? fetchFrom : chunk.firstLineNumber
+
+      log.debug(
+        'fetchLines[{fetchId}]: received {lineCount} {linesNoun}, backend says firstLine={firstLine}, caching at {cacheStart}',
+        {
+          fetchId,
+          lineCount: chunk.lines.length,
+          linesNoun: pluralize(chunk.lines.length, 'line'),
+          firstLine: chunk.firstLineNumber,
+          cacheStart: cacheStartLine,
+        },
+      )
+
+      for (let i = 0; i < chunk.lines.length; i++) {
+        lineCache.set(cacheStartLine + i, chunk.lines[i])
+      }
+
+      if (chunk.totalLines !== null && chunk.totalLines !== deps.getTotalLines()) {
+        updateTotalLines(chunk.totalLines)
+      }
+    } catch (e) {
+      if (fetchId === currentFetchId) {
+        if (isIpcError(e) && e.timedOut) {
+          deps.onTimeoutError()
+          log.error('fetchLines[{fetchId}]: timed out', { fetchId })
+        } else {
+          const msg = isIpcError(e) ? e.message : String(e)
+          log.error('fetchLines[{fetchId}]: failed with error {error}', { fetchId, error: msg })
+        }
+      }
+    }
+  }
+
+  function handleScroll() {
+    if (contentRef) {
+      scrollTop = contentRef.scrollTop
+      viewportHeight = contentRef.clientHeight
+    }
+  }
+
+  function scrollByLines(lines: number) {
+    if (!contentRef) return
+
+    if (heightMap.ready) {
+      // Find current line at the top of viewport, move by `lines` lines, look up new position
+      const unscaledY = scrollScale < 1 ? contentRef.scrollTop / scrollScale : contentRef.scrollTop
+      const currentLine = heightMap.getLineAtPosition(unscaledY)
+      const targetLine = Math.max(0, Math.min(estimatedTotalLines() - 1, currentLine + lines))
+      contentRef.scrollTop = Math.max(0, heightMap.getLineTop(targetLine) * scrollScale)
+    } else {
+      contentRef.scrollTop = Math.max(0, contentRef.scrollTop + lines * scrollLineHeight)
+    }
+  }
+
+  function scrollByPages(pages: number) {
+    if (!contentRef) return
+
+    if (heightMap.ready) {
+      // Move by approximately one viewport worth of content
+      const pageHeight = contentRef.clientHeight
+      const newScrollTop = Math.max(0, contentRef.scrollTop + pages * pageHeight)
+      contentRef.scrollTop = newScrollTop
+    } else {
+      const linesPerPage = Math.floor(contentRef.clientHeight / effectiveLineHeight) - 1
+      contentRef.scrollTop = Math.max(0, contentRef.scrollTop + pages * linesPerPage * scrollLineHeight)
+    }
+  }
+
+  function scrollToStart() {
+    if (contentRef) {
+      contentRef.scrollTop = 0
+    }
+  }
+
+  function scrollToEnd() {
+    if (contentRef) {
+      contentRef.scrollTop = contentRef.scrollHeight - contentRef.clientHeight
+    }
+  }
+
+  function runFetchEffect() {
+    const from = visibleFrom
+    const to = visibleTo
+    const sessionId = deps.getSessionId()
+    if (sessionId && needsFetch(from, to)) {
+      scheduleFetch(from, to)
+    }
+  }
+
+  /**
+   * Force a fetch of the current visible range, bypassing the cache check. Used
+   * when the cache was deliberately invalidated (encoding switch) so the next
+   * render shows freshly-decoded lines without waiting for the user to scroll.
+   */
+  function fetchVisibleNow() {
+    const sessionId = deps.getSessionId()
+    if (!sessionId) return
+    void fetchLines(visibleFrom, visibleTo)
+  }
+
+  function runContentWidthEffect() {
+    if (wordWrap) return
+    void visibleLines
+    const rafId = requestAnimationFrame(() => {
+      if (linesContainerRef) {
+        const w = linesContainerRef.scrollWidth
+        if (w > contentWidth) {
+          contentWidth = w
+        }
+      }
+    })
+    return () => {
+      cancelAnimationFrame(rafId)
+    }
+  }
+
+  function runWrappedLineHeightEffect() {
+    if (!wordWrap) return
+
+    if (heightMap.ready) return // Height map replaces DOM-based averaging
+    void scrollTop
+    const rafId = requestAnimationFrame(() => {
+      if (!linesContainerRef) return
+      const lineCount = linesContainerRef.children.length
+      if (lineCount === 0) return
+      const renderedHeight = linesContainerRef.getBoundingClientRect().height
+      if (renderedHeight > 0) {
+        const measured = renderedHeight / lineCount
+        if (Math.abs(measured - avgWrappedLineHeight) > 1) {
+          avgWrappedLineHeight = measured
+        }
+      }
+    })
+    return () => {
+      cancelAnimationFrame(rafId)
+    }
+  }
+
+  let prevScrollLineHeight = getLineHeight()
+  function runScrollCompensationEffect() {
+    const newSLH = scrollLineHeight
+    if (!contentRef || prevScrollLineHeight === newSLH) {
+      prevScrollLineHeight = newSLH
+      return
+    }
+
+    if (heightMap.ready) {
+      // With height map: find the line at current viewport top, look up its new position
+      const anchorLine = getAnchorLine()
+      contentRef.scrollTop = heightMap.getLineTop(anchorLine) * scrollScale
+    } else {
+      // Without height map: scale proportionally (existing behavior)
+      const ratio = newSLH / prevScrollLineHeight
+      contentRef.scrollTop = Math.round(contentRef.scrollTop * ratio)
+    }
+    prevScrollLineHeight = newSLH
+  }
+
+  /**
+   * Watches wordWrap + getAllLines + getTextWidth and triggers height map preparation
+   * when all conditions are met (word wrap on, fullLoad lines available, width known).
+   * Does NOT re-prepare if the height map is already ready; width changes are handled
+   * by runHeightMapReflowEffect via reflow() instead.
+   */
+  function runHeightMapInitEffect() {
+    // Read reactive deps to establish tracking
+
+    const ww = wordWrap
+    const lines = deps.getAllLines()
+    const textWidth = deps.getTextWidth()
+
+    if (!ww) {
+      heightMap.cancel()
+      return
+    }
+
+    if (heightMap.ready) return // Width changes handled by reflow, not re-preparation
+
+    if (lines !== null && lines.length > 0 && textWidth > 0) {
+      heightMap.prepareLines(lines, textWidth)
+    }
+  }
+
+  /**
+   * Watches textWidth and calls heightMap.reflow() when it changes.
+   * Compensates scroll position synchronously to prevent feedback loops.
+   */
+  let prevTextWidth = 0
+  function runHeightMapReflowEffect() {
+    const textWidth = deps.getTextWidth()
+
+    // Only react to actual textWidth changes. The prevTextWidth guard prevents this
+    // effect from re-running due to other reactive dependencies (heightMap.ready, version).
+    if (textWidth <= 0 || textWidth === prevTextWidth) return
+    if (!heightMap.ready) {
+      prevTextWidth = textWidth
+      return
+    }
+    prevTextWidth = textWidth
+
+    // Reflow is a no-op if width hasn't changed (heightMap also guards internally).
+    heightMap.reflow(textWidth)
+
+    // Scroll compensation after reflow: preserve the scroll fraction.
+    if (contentRef) {
+      const totalHeight = heightMap.getTotalHeight() * scrollScale
+      if (totalHeight > 0 && spacerHeight > 0) {
+        contentRef.scrollTop = (contentRef.scrollTop / spacerHeight) * totalHeight
+      }
+    }
+  }
+
+  // After the user settles on a new text scale, the line height the height
+  // map baked in is stale. Re-layout (without changing width) so wrapped-line
+  // heights match the new font. This runs inside the same debounced "settled"
+  // event the file-list column-width path uses, so we don't thrash mid-drag.
+  const unsubscribeScaleChange = onDebouncedScaleChange(() => {
+    heightMap.recomputeForLineHeightChange()
+  })
+
+  function destroy() {
+    if (fetchDebounceTimer) clearTimeout(fetchDebounceTimer)
+    heightMap.cancel()
+    unsubscribeScaleChange()
+  }
+
+  return {
+    lineCache,
+    get scrollTop() {
+      return scrollTop
+    },
+    get viewportHeight() {
+      return viewportHeight
+    },
+    get contentRef() {
+      return contentRef
+    },
+    set contentRef(v: HTMLDivElement | undefined) {
+      contentRef = v
+    },
+    get containerRef() {
+      return containerRef
+    },
+    set containerRef(v: HTMLElement | undefined) {
+      containerRef = v
+    },
+    get linesContainerRef() {
+      return linesContainerRef
+    },
+    set linesContainerRef(v: HTMLDivElement | undefined) {
+      linesContainerRef = v
+    },
+    get contentWidth() {
+      return contentWidth
+    },
+    set contentWidth(v: number) {
+      contentWidth = v
+    },
+    get wordWrap() {
+      return wordWrap
+    },
+    set wordWrap(v: boolean) {
+      wordWrap = v
+    },
+    get effectiveLineHeight() {
+      return effectiveLineHeight
+    },
+    get scrollLineHeight() {
+      return scrollLineHeight
+    },
+    get visibleFrom() {
+      return visibleFrom
+    },
+    get visibleLines() {
+      return visibleLines
+    },
+    get gutterWidth() {
+      return gutterWidth
+    },
+    get spacerHeight() {
+      return spacerHeight
+    },
+    get linesOffset() {
+      return linesOffset
+    },
+    get heightMapReady() {
+      return heightMap.ready
+    },
+    estimatedTotalLines,
+    getLineTop,
+    handleScroll,
+    scrollByLines,
+    scrollByPages,
+    scrollToStart,
+    scrollToEnd,
+    runFetchEffect,
+    fetchVisibleNow,
+    runContentWidthEffect,
+    runWrappedLineHeightEffect,
+    runScrollCompensationEffect,
+    runHeightMapInitEffect,
+    runHeightMapReflowEffect,
+    destroy,
+  }
+}

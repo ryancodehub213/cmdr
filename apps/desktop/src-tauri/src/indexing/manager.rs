@@ -1,0 +1,982 @@
+//! `IndexManager`: central coordinator for the drive indexing system.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use tauri::AppHandle;
+use tauri_specta::Event;
+
+use super::event_loop::{
+    JOURNAL_GAP_THRESHOLD, ReplayConfig, WATCHER_CHANNEL_CAPACITY, run_live_event_loop, run_replay_event_loop,
+};
+use super::events::{
+    ActivityPhase, DEBUG_STATS, IndexAggregationCompleteEvent, IndexDebugStatusResponse, IndexDirUpdatedEvent,
+    IndexScanCompleteEvent, IndexScanProgressEvent, IndexScanStartedEvent, IndexStatusResponse, PhaseRecord,
+    RescanReason, emit_rescan_notification,
+};
+use super::partial_agg;
+use super::reconciler::{self, EventReconciler};
+use super::scanner::{self, ScanConfig};
+use super::state::{INDEXING, IndexPhase};
+use super::store::IndexStore;
+use super::watcher::{self, DriveWatcher};
+use super::writer::{IndexWriter, WriteMessage};
+use crate::file_system::listing::caching;
+use crate::ignore_poison::IgnorePoison;
+use crate::pluralize::pluralize;
+
+// ── IndexManager ─────────────────────────────────────────────────────
+
+/// Central coordinator for the drive indexing system.
+///
+/// Owns the SQLite store (reads), the writer thread (writes), and the scanner handle.
+/// Accessed by module-level functions that lock the `INDEXING` static.
+pub(crate) struct IndexManager {
+    /// Volume ID (for example, "root" for /)
+    pub(super) volume_id: String,
+    /// Volume root path
+    volume_root: PathBuf,
+    /// SQLite store for reads
+    pub(super) store: IndexStore,
+    /// Writer handle for sending writes
+    pub(super) writer: IndexWriter,
+    /// Handle to the active full scan (if running)
+    scan_handle: Option<scanner::ScanHandle>,
+    /// FSEvents watcher (started alongside scan, persists after scan completes)
+    drive_watcher: Option<DriveWatcher>,
+    /// Live event processing task (runs after reconciliation completes).
+    /// Shared with spawned async tasks so they can store the handle.
+    live_event_task: Arc<std::sync::Mutex<Option<tauri::async_runtime::JoinHandle<()>>>>,
+    /// Tauri app handle for emitting events
+    pub(super) app: AppHandle,
+    /// Whether a full scan is currently running. Shared with the completion handler.
+    pub(super) scanning: Arc<AtomicBool>,
+    /// Calibration for the in-flight scan, captured in `start_scan`: the prior
+    /// completed scan's totals (read from meta before truncating) plus the
+    /// scanned volume's used bytes (fetched once). A plain field is enough —
+    /// `start_scan` is `&mut self` and `get_status` is `&self`. `None` until the
+    /// first scan starts; refreshed at the start of every scan.
+    scan_calibration: Option<ScanCalibration>,
+}
+
+/// The static, per-scan inputs the frontend needs to pick and drive a scan
+/// progress tier. Captured once at scan start (`get_status` reads it back for
+/// late-join), so the moving 500 ms progress events carry only live counters.
+#[derive(Debug, Clone, Copy)]
+struct ScanCalibration {
+    /// The prior completed scan's persisted totals (tier-1 denominator + ETA seed).
+    prior: super::store::ScanCalibration,
+    /// The scanned volume's used bytes at scan start (tier-2 denominator). `None`
+    /// when the space-info fetch failed; never blocks or delays the scan.
+    volume_used_bytes: Option<u64>,
+}
+
+/// The live scan-progress fields `get_status` surfaces on `IndexStatusResponse`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LiveScanCounters {
+    entries_scanned: u64,
+    dirs_found: u64,
+    bytes_scanned: u64,
+    volume_used_bytes: Option<u64>,
+}
+
+/// Derive the live scan counters for `get_status` from the active scan's progress
+/// snapshot and the stashed per-scan calibration. Extracted as a pure function so
+/// the snapshot-and-calibration combining is unit-testable without an `AppHandle`
+/// (`get_status` itself needs a full `IndexManager`, which the module's testing
+/// bar keeps under integration coverage). No active scan → all-zero counters; the
+/// `volume_used_bytes` denominator rides the stashed calibration so a mid-scan
+/// window reload can still backfill tier-2 progress after missing the started event.
+fn live_scan_counters(
+    snapshot: Option<scanner::ScanProgressSnapshot>,
+    calibration: Option<ScanCalibration>,
+) -> LiveScanCounters {
+    LiveScanCounters {
+        entries_scanned: snapshot.map(|s| s.entries_scanned).unwrap_or(0),
+        dirs_found: snapshot.map(|s| s.dirs_found).unwrap_or(0),
+        bytes_scanned: snapshot.map(|s| s.bytes_scanned).unwrap_or(0),
+        volume_used_bytes: calibration.and_then(|c| c.volume_used_bytes),
+    }
+}
+
+impl IndexManager {
+    /// Create a new IndexManager for a volume.
+    ///
+    /// Opens (or creates) the SQLite database, spawns the writer thread,
+    /// and initializes the path resolver.
+    pub fn new(volume_id: String, volume_root: PathBuf, app: AppHandle) -> Result<Self, String> {
+        let data_dir = crate::config::resolved_app_data_dir(&app)?;
+
+        let db_path = data_dir.join(format!("index-{volume_id}.db"));
+
+        let store = IndexStore::open(&db_path).map_err(|e| format!("Failed to open index store: {e}"))?;
+
+        let writer = IndexWriter::spawn(&db_path, Some(app.clone()))
+            .map_err(|e| format!("Failed to spawn index writer: {e}"))?;
+
+        log::debug!(
+            "IndexManager created for volume '{volume_id}' at {}",
+            volume_root.display()
+        );
+
+        Ok(Self {
+            volume_id,
+            volume_root,
+            store,
+            writer,
+            scan_handle: None,
+            drive_watcher: None,
+            live_event_task: Arc::new(std::sync::Mutex::new(None)),
+            app,
+            scanning: Arc::new(AtomicBool::new(false)),
+            scan_calibration: None,
+        })
+    }
+
+    /// Resume from an existing index or start a fresh full scan.
+    ///
+    /// **macOS (with event replay support):**
+    /// If an existing index exists (`scan_completed_at` is set in meta) and we have a
+    /// stored `last_event_id`, start the FSEvents watcher with `sinceWhen = last_event_id`
+    /// to replay the journal. If the journal is unavailable, fall back to a full scan.
+    ///
+    /// **Linux (no event replay):**
+    /// Always does a full scan on startup. The existing index DB is kept as-is for
+    /// instant enrichment; the scan overwrites stale entries. The watcher starts
+    /// alongside the scan for live events.
+    ///
+    /// **No existing index:** Full scan via `start_scan()`.
+    pub fn resume_or_scan(&mut self) -> Result<(), String> {
+        let status = self
+            .store
+            .get_index_status()
+            .map_err(|e| format!("Failed to get index status: {e}"))?;
+
+        // Event ID replay is only available on macOS (FSEvents journal).
+        // On Linux (inotify), always rescan -- there's no journal to replay.
+        if watcher::supports_event_replay() && status.scan_completed_at.is_some() {
+            if let Some(ref last_event_id_str) = status.last_event_id {
+                let last_event_id: u64 = last_event_id_str.parse().unwrap_or(0);
+                if last_event_id > 0 {
+                    // Pre-check: compare stored event ID with current system event ID.
+                    // If the gap is too large, skip replay entirely. Replaying tens of
+                    // millions of events is slower than a fresh scan. The watcher channel
+                    // (32K capacity) has overflow detection as a secondary safety net.
+                    let current_id = watcher::current_event_id();
+                    if current_id > 0 && current_id > last_event_id + JOURNAL_GAP_THRESHOLD {
+                        let gap = current_id - last_event_id;
+                        emit_rescan_notification(
+                            &self.app,
+                            &self.volume_id,
+                            RescanReason::StaleIndex,
+                            format!(
+                                "Stored last_event_id={last_event_id}, current system \
+                                 event_id={current_id}, gap={gap} \
+                                 (threshold={JOURNAL_GAP_THRESHOLD}). \
+                                 The app likely hasn't run for a long time."
+                            ),
+                        );
+                        return self.start_scan("stale index: journal gap too large");
+                    }
+
+                    let current_id = watcher::current_event_id();
+                    let gap = current_id.saturating_sub(last_event_id);
+                    log::info!(
+                        "Startup: cold-start replay (last_event_id={last_event_id}, current={current_id}, gap={gap})",
+                    );
+                    return self.start_replay(last_event_id);
+                }
+            }
+            log::info!("Startup: fresh scan (existing index has no last_event_id)");
+        } else if status.scan_completed_at.is_some() {
+            log::info!("Startup: full rescan (no event replay on this platform)");
+        } else if status.last_event_id.is_some() {
+            emit_rescan_notification(
+                &self.app,
+                &self.volume_id,
+                RescanReason::IncompletePreviousScan,
+                "Index DB exists but scan_completed_at is not set. Previous scan likely didn't \
+                 finish."
+                    .to_string(),
+            );
+        } else {
+            log::info!("Startup: fresh scan (no existing index)");
+        }
+
+        // Determine the trigger string for the scan phase
+        let trigger = if status.last_event_id.is_some() && status.scan_completed_at.is_none() {
+            "incomplete previous scan"
+        } else if status.scan_completed_at.is_some() {
+            "full rescan (no event replay on this platform)"
+        } else {
+            "fresh scan"
+        };
+        self.start_scan(trigger)
+    }
+
+    /// Resume from an existing index by replaying FSEvents journal since `since_event_id`.
+    ///
+    /// Starts the watcher with `sinceWhen = since_event_id`. The watcher replays
+    /// journal events which are processed as live events. If the journal is
+    /// unavailable (gap detected), falls back to a full scan.
+    fn start_replay(&mut self, since_event_id: u64) -> Result<(), String> {
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(WATCHER_CHANNEL_CAPACITY);
+        let current_id = watcher::current_event_id();
+
+        let watcher_overflow: Option<Arc<AtomicBool>>;
+        match DriveWatcher::start(&self.volume_root, since_event_id, event_tx) {
+            Ok(watcher) => {
+                watcher_overflow = Some(watcher.overflow_flag());
+                self.drive_watcher = Some(watcher);
+                DEBUG_STATS.watcher_active.store(true, Ordering::Relaxed);
+                let gap = current_id.saturating_sub(since_event_id);
+                DEBUG_STATS.set_phase(
+                    ActivityPhase::Replaying,
+                    &format!("app launch, ~{}", pluralize(gap, "pending FSEvent")),
+                );
+                log::info!("Replay: watcher started (since_event_id={since_event_id}, current={current_id})");
+            }
+            Err(e) => {
+                emit_rescan_notification(
+                    &self.app,
+                    &self.volume_id,
+                    RescanReason::WatcherStartFailed,
+                    format!("DriveWatcher failed to start for replay: {e}"),
+                );
+                return self.start_scan("watcher failed to start for replay");
+            }
+        }
+
+        // Estimated total events for progress reporting (approximate: not all IDs
+        // in the range belong to our volume)
+        let estimated_total = if current_id > since_event_id {
+            Some(current_id - since_event_id)
+        } else {
+            None
+        };
+
+        // Suppress verifier until replay completes. The spawned task resets
+        // this to false when replay is done (or on fallback to full scan).
+        self.scanning.store(true, Ordering::Relaxed);
+
+        // Spawn the replay event processing loop
+        let writer = self.writer.clone();
+        let app = self.app.clone();
+        let volume_id = self.volume_id.clone();
+        let live_event_task_slot = Arc::clone(&self.live_event_task);
+        let scanning = Arc::clone(&self.scanning);
+
+        // We need a way for the replay loop to signal "journal unavailable, need full scan".
+        // Use a oneshot channel: if the replay detects a gap, it sends a signal.
+        let (fallback_tx, fallback_rx) = tokio::sync::oneshot::channel::<()>();
+
+        // Use tauri::async_runtime::spawn because indexing can start from the
+        // synchronous Tauri setup() hook where no Tokio runtime context exists.
+        // Store the handle so shutdown() can wait for it to drain.
+        let handle = tauri::async_runtime::spawn(async move {
+            let result = run_replay_event_loop(
+                event_rx,
+                writer.clone(),
+                app.clone(),
+                ReplayConfig {
+                    volume_id: volume_id.clone(),
+                    since_event_id,
+                    estimated_total,
+                },
+                fallback_tx,
+                watcher_overflow,
+                Arc::clone(&scanning),
+            )
+            .await;
+
+            // Live event loop ended (shutdown). Clear scanning as a safety net
+            // (normally cleared inside run_replay_event_loop after replay phase).
+            scanning.store(false, Ordering::Relaxed);
+
+            if let Err(e) = result {
+                log::warn!("Replay event loop error: {e}");
+            }
+        });
+        {
+            let mut guard = live_event_task_slot.lock_ignore_poison();
+            *guard = Some(handle);
+        }
+
+        // Spawn a task that watches for the fallback signal and triggers a full scan if needed.
+        tauri::async_runtime::spawn(async move {
+            if fallback_rx.await.is_ok() {
+                log::warn!("Journal replay detected gap, initiating full scan fallback");
+                let mut guard = match INDEXING.lock() {
+                    Ok(g) => g,
+                    Err(e) => {
+                        log::warn!("Failed to lock state for fallback scan: {e}");
+                        return;
+                    }
+                };
+                if let IndexPhase::Running(mgr) = &mut *guard {
+                    // Stop the current watcher (replay detected it's useless)
+                    if let Some(ref mut watcher) = mgr.drive_watcher {
+                        watcher.stop();
+                    }
+                    mgr.drive_watcher = None;
+                    {
+                        let mut task_guard = mgr.live_event_task.lock_ignore_poison();
+                        if let Some(task) = task_guard.take() {
+                            task.abort();
+                        }
+                    }
+
+                    if let Err(e) = mgr.start_scan("journal replay detected gap") {
+                        log::warn!("Fallback full scan failed: {e}");
+                    }
+                }
+            }
+        });
+
+        Ok(())
+    }
+
+    /// Start a full volume scan with concurrent FSEvents watching.
+    ///
+    /// Flow:
+    /// 1. Start DriveWatcher (sinceWhen=0) to buffer events during the scan
+    /// 2. Record scan-start event ID
+    /// 3. Start the full scan
+    /// 4. On scan completion: replay buffered events, switch to live mode
+    /// 5. Live events processed continuously until shutdown
+    pub fn start_scan(&mut self, scan_trigger: &str) -> Result<(), String> {
+        if self.scanning.load(Ordering::Relaxed) {
+            return Err("Scan already running".to_string());
+        }
+
+        // Step 0: Capture this scan's calibration BEFORE truncating.
+        //
+        // The prior completed scan's totals are read straight off the live read
+        // connection: the calibration keys survive `TruncateData` (it preserves
+        // `meta`), but reading first keeps the data flow obviously correct — we
+        // snapshot the previous scan's numbers before the truncate touches anything.
+        let prior = IndexStore::read_scan_calibration(self.store.read_conn()).unwrap_or_else(|e| {
+            log::warn!("Failed to read prior scan calibration (tier-1 will degrade): {e}");
+            super::store::ScanCalibration::default()
+        });
+
+        // Fetch the scanned volume's used bytes ONCE (tier-2 denominator). The call
+        // does disk I/O — an NSURL XPC round-trip on macOS, `statvfs` on Linux — and
+        // `start_scan` runs in async contexts (the auto-start spawn, async Tauri
+        // commands), so wrap it in `block_in_place`, matching the `flush_blocking`
+        // call below. A bare blocking call on a tokio worker can stall on a wedged
+        // mount. Failure → `None`; never block or delay the scan for the denominator.
+        let volume_root = self.volume_root.clone();
+        let volume_used_bytes = tokio::task::block_in_place(|| {
+            crate::file_system::volume::backends::get_space_info_for_path(&volume_root)
+                .map(|info| info.used_bytes)
+                .map_err(|e| log::warn!("Failed to read volume used bytes (tier-2 will degrade): {e}"))
+                .ok()
+        });
+
+        let calibration = ScanCalibration {
+            prior,
+            volume_used_bytes,
+        };
+        self.scan_calibration = Some(calibration);
+
+        // Step 0a: Clear the previous scan's completion marker BEFORE truncating.
+        // Without this, a rescan killed mid-way (power loss, `kill -9`) leaves the
+        // PREVIOUS scan's `scan_completed_at` in meta on top of a truncated/partial
+        // `entries` table, so the next startup takes the journal-replay path over a
+        // gutted index instead of the `IncompletePreviousScan` fresh rescan. The
+        // calibration keys (`total_entries`, `total_physical_bytes`, `scan_duration_ms`)
+        // are intentionally left intact so they keep describing the last COMPLETED
+        // scan throughout this one. The same flush below covers both sends.
+        if let Err(e) = self
+            .writer
+            .send(WriteMessage::DeleteMeta("scan_completed_at".to_string()))
+        {
+            log::warn!("Failed to send DeleteMeta(scan_completed_at): {e}");
+        }
+
+        // Step 0b: Truncate entries + dir_stats so the scan inserts into an empty DB.
+        // Without this, INSERT OR REPLACE on a populated table with the `platform_case`
+        // collation is ~12x slower (30 min vs 2.5 min), and old rows with stale IDs
+        // accumulate as orphaned subtrees, bloating the DB 3-4x per scan cycle.
+        if let Err(e) = self.writer.send(WriteMessage::TruncateData) {
+            log::warn!("Failed to send TruncateData: {e}");
+        }
+        if let Err(e) = tokio::task::block_in_place(|| self.writer.flush_blocking()) {
+            log::warn!("Failed to flush after TruncateData: {e}");
+        }
+
+        // Step 1: Start the FSEvents watcher BEFORE the scan so we don't miss events
+        let (event_tx, event_rx) = tokio::sync::mpsc::channel(WATCHER_CHANNEL_CAPACITY);
+        let scan_start_event_id = watcher::current_event_id();
+
+        // In E2E mode, scope the watcher to the fixture directory instead of `/`.
+        // On Linux, inotify's RecursiveMode::Recursive adds a watch per subdirectory,
+        // so watching `/` blocks for minutes on a container with thousands of dirs.
+        let watcher_root = std::env::var("CMDR_E2E_START_PATH")
+            .ok()
+            .map(PathBuf::from)
+            .unwrap_or_else(|| self.volume_root.clone());
+
+        // watcher_overflow is None if the watcher failed to start (non-fatal).
+        let watcher_overflow: Option<Arc<AtomicBool>>;
+        match DriveWatcher::start(&watcher_root, 0, event_tx) {
+            Ok(watcher) => {
+                watcher_overflow = Some(watcher.overflow_flag());
+                self.drive_watcher = Some(watcher);
+                DEBUG_STATS.watcher_active.store(true, Ordering::Relaxed);
+                log::info!("Scan: watcher started (scan_start_event_id={scan_start_event_id})");
+            }
+            Err(e) => {
+                watcher_overflow = None;
+                // Watcher failure is non-fatal: scan works without it, just no live updates
+                log::warn!("Failed to start DriveWatcher (scan will proceed without watcher): {e}");
+            }
+        }
+
+        // Emit started event with the static, per-scan calibration. Static values
+        // ride this event once; the 500 ms progress event carries only the moving
+        // counters, so the FE never re-receives constants. The tier decision
+        // (calibrated vs rough) is then a pure function of this one event.
+        let _ = IndexScanStartedEvent {
+            volume_id: self.volume_id.clone(),
+            prior_total_entries: calibration.prior.total_entries,
+            prior_scan_duration_ms: calibration.prior.scan_duration_ms,
+            volume_used_bytes: calibration.volume_used_bytes,
+        }
+        .emit(&self.app);
+
+        DEBUG_STATS.set_phase(ActivityPhase::Scanning, scan_trigger);
+
+        // Step 2: Start the full scan
+        let config = ScanConfig {
+            root: self.volume_root.clone(),
+            ..ScanConfig::default()
+        };
+
+        let (scan_handle, join_handle) =
+            scanner::scan_volume(config, &self.writer).map_err(|e| format!("Failed to start scan: {e}"))?;
+
+        self.scanning.store(true, Ordering::Relaxed);
+
+        // Shared flag: set to true when the scan finishes (or fails/panics), so the
+        // progress reporter can exit its loop.
+        let scan_done = Arc::new(AtomicBool::new(false));
+
+        // Spawn progress reporter (polls every 500ms, exits when scan_done is set).
+        // Use tauri::async_runtime::spawn because indexing can start from the
+        // synchronous Tauri setup() hook where no Tokio runtime context exists.
+        let progress = Arc::clone(&scan_handle.progress);
+        let volume_id_progress = self.volume_id.clone();
+        let app_progress = self.app.clone();
+        let scan_done_progress = Arc::clone(&scan_done);
+        let writer_progress = self.writer.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut tick: u64 = 0;
+            loop {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                if scan_done_progress.load(Ordering::Relaxed) {
+                    break;
+                }
+                let snap = progress.snapshot();
+                let _ = IndexScanProgressEvent {
+                    volume_id: volume_id_progress.clone(),
+                    entries_scanned: snap.entries_scanned,
+                    dirs_found: snap.dirs_found,
+                    bytes_scanned: snap.bytes_scanned,
+                }
+                .emit(&app_progress);
+
+                // Mid-scan partial aggregation: on the interval-th tick (and only
+                // when the writer isn't backed up), ask the writer to compute and
+                // write a bounded subset of partial dir sizes so visible listings
+                // show growing numbers during the scan. The whole block sits
+                // behind the gate so skipped ticks do zero extra work — which also
+                // makes disabling the feature a single call-site toggle. All logic
+                // lives in the tested helpers; this body just snapshots and sends.
+                tick += 1;
+                if partial_agg::should_send_partial_agg(tick, writer_progress.queue_depth()) {
+                    // Take the cheap, owned listing snapshot first and let its
+                    // read lock drop before any path work; don't hold a
+                    // cross-subsystem lock through normalization.
+                    let listings = caching::snapshot_listings();
+                    let hot_paths = partial_agg::collect_hot_paths(&listings, &volume_id_progress);
+                    match writer_progress.try_send(WriteMessage::ComputePartialAggregates { hot_paths }) {
+                        Ok(true) => {}
+                        Ok(false) => log::debug!("Partial aggregation pass dropped: writer channel full"),
+                        Err(e) => log::debug!("Partial aggregation send failed (writer gone): {e}"),
+                    }
+                }
+            }
+        });
+
+        // Step 3: Spawn completion handler that also does reconciliation.
+        // Use tauri::async_runtime::spawn because indexing can start from the
+        // synchronous Tauri setup() hook where no Tokio runtime context exists.
+        let volume_id = self.volume_id.clone();
+        let app = self.app.clone();
+        let writer = self.writer.clone();
+        let scanning = Arc::clone(&self.scanning);
+        let live_event_task_slot = Arc::clone(&self.live_event_task);
+        let watcher_overflow_flag = watcher_overflow;
+        tauri::async_runtime::spawn(async move {
+            // Wait for scan to complete
+            let join_result = tokio::task::spawn_blocking(move || join_handle.join()).await;
+
+            // Signal the progress reporter to stop regardless of outcome
+            scan_done.store(true, Ordering::Relaxed);
+            // Reset scanning flag so get_status() reports correctly and new scans can start
+            scanning.store(false, Ordering::Relaxed);
+
+            // Flatten the outer Result (from spawn_blocking) and inner Result (from thread join)
+            let result = match join_result {
+                Ok(thread_result) => thread_result,
+                Err(e) => {
+                    log::warn!("Completion handler task failed: {e}");
+                    return;
+                }
+            };
+
+            match result {
+                Ok(Ok(summary)) => {
+                    log::info!(
+                        "Scan: complete ({} entries, {} dirs, {:.1}s)",
+                        summary.total_entries,
+                        summary.total_dirs,
+                        summary.duration_ms as f64 / 1000.0,
+                    );
+
+                    DEBUG_STATS.close_phase_with_stats(vec![
+                        ("entries", summary.total_entries.to_string()),
+                        ("dirs", summary.total_dirs.to_string()),
+                        ("duration_s", format!("{:.1}", summary.duration_ms as f64 / 1000.0)),
+                    ]);
+                    DEBUG_STATS.set_phase(ActivityPhase::Aggregating, "post-scan");
+
+                    // Step 4: Reconcile buffered watcher events
+                    let mut reconciler = EventReconciler::new();
+
+                    // Drain all buffered events from the channel into the reconciler
+                    let mut event_rx = event_rx;
+                    let mut buffered_count = 0u64;
+                    while let Ok(event) = event_rx.try_recv() {
+                        reconciler.buffer_event(event);
+                        buffered_count += 1;
+                    }
+                    log::info!(
+                        "Reconciler: {} buffered during scan",
+                        pluralize(buffered_count, "event")
+                    );
+
+                    if reconciler.did_buffer_overflow() {
+                        emit_rescan_notification(
+                            &app,
+                            &volume_id,
+                            RescanReason::ReconcilerBufferOverflow,
+                            "The filesystem watcher buffered over 500,000 events during the \
+                             scan, exceeding the reconciler's capacity. A lot of filesystem \
+                             activity was happening during the scan."
+                                .to_string(),
+                        );
+                    }
+
+                    // Check if the FSEvents channel overflowed (events dropped
+                    // before reaching the forward task). If so, our buffered events
+                    // are incomplete. The reconciler replay will miss changes.
+                    // We still proceed (the scan data itself is fine), but log a
+                    // warning. The live event loop will detect the overflow flag
+                    // and trigger a rescan at that point, since a fresh scan is
+                    // the only way to recover from dropped events.
+                    if let Some(ref flag) = watcher_overflow_flag
+                        && flag.load(Ordering::Relaxed)
+                    {
+                        log::info!(
+                            "FSEvents channel overflowed during scan. Some watcher \
+                                 events were dropped. Live event loop will trigger a rescan."
+                        );
+                    }
+
+                    // Emit scan-complete first, then start the flushing phase.
+                    // Order matters: the frontend's scan-complete handler calls
+                    // resetAggregation(), so the saving_entries event must come
+                    // after to avoid being immediately cleared.
+                    let _ = IndexScanCompleteEvent {
+                        volume_id: volume_id.clone(),
+                        total_entries: summary.total_entries,
+                        total_dirs: summary.total_dirs,
+                        duration_ms: summary.duration_ms,
+                    }
+                    .emit(&app);
+
+                    // Tell the writer how many entries the scan produced, so it
+                    // can report flushing progress as it drains remaining
+                    // InsertEntriesV2 batches from the channel.
+                    writer.set_expected_total_entries(summary.total_entries);
+
+                    // Flush the writer to ensure all scan batches are committed
+                    // before opening the read connection. Without this, the WAL
+                    // snapshot may not include the latest InsertEntriesV2 batches,
+                    // causing resolve_path to fail for recently-scanned parents.
+                    if let Err(e) = writer.flush().await {
+                        log::warn!("Reconciler: writer flush before replay failed: {e}");
+                    }
+
+                    // Signal that aggregation (and entry flushing) is complete.
+                    // The flush above drains all queued writes including
+                    // ComputeAllAggregates, so by this point the UI can dismiss
+                    // the progress overlay.
+                    let _ = IndexAggregationCompleteEvent.emit(&app);
+
+                    DEBUG_STATS.close_phase_with_stats(vec![]);
+                    DEBUG_STATS.set_phase(ActivityPhase::Reconciling, "post-scan");
+
+                    // Tell the frontend to refresh all visible listings. Directory
+                    // sizes are now available for the first time after a full scan.
+                    let _ = IndexDirUpdatedEvent {
+                        paths: vec!["/".to_string()],
+                    }
+                    .emit(&app);
+
+                    // Store scan metadata now, before the reconciler replay which
+                    // can fail (e.g. "database is locked") and cause an early return.
+                    // Without this, scan_completed_at is never persisted and the next
+                    // startup triggers a full rescan of the entire volume.
+                    //
+                    // Gate ALL meta writes behind `!was_cancelled`: a user-stopped scan
+                    // holds only partial totals, and writing `scan_completed_at` for it
+                    // would mark a partial index as complete — the next startup would skip
+                    // the `IncompletePreviousScan` fresh rescan. With the clear-at-start
+                    // above, a cancelled scan leaves NO completion marker, so it heals on
+                    // restart. The reconcile/live transition below is intentionally NOT
+                    // gated; only the meta writes are.
+                    if !summary.was_cancelled {
+                        let now = std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)
+                            .map(|d| d.as_secs().to_string())
+                            .unwrap_or_default();
+                        let _ = writer.send(WriteMessage::UpdateMeta {
+                            key: "scan_completed_at".to_string(),
+                            value: now,
+                        });
+                        let _ = writer.send(WriteMessage::UpdateMeta {
+                            key: "scan_duration_ms".to_string(),
+                            value: summary.duration_ms.to_string(),
+                        });
+                        let _ = writer.send(WriteMessage::UpdateMeta {
+                            key: "total_entries".to_string(),
+                            value: summary.total_entries.to_string(),
+                        });
+                        let _ = writer.send(WriteMessage::UpdateMeta {
+                            key: "total_physical_bytes".to_string(),
+                            value: summary.total_physical_bytes.to_string(),
+                        });
+                        let _ = writer.send(WriteMessage::UpdateMeta {
+                            key: "volume_path".to_string(),
+                            value: "/".to_string(),
+                        });
+                    }
+
+                    // Open a read connection for path resolution during replay
+                    let replay_conn = match IndexStore::open_read_connection(&writer.db_path()) {
+                        Ok(c) => c,
+                        Err(e) => {
+                            log::warn!("Reconciler: failed to open read connection for replay: {e}");
+                            return;
+                        }
+                    };
+
+                    // Set a baseline last_event_id so there's always a valid
+                    // event ID even if no live events were buffered during the scan.
+                    // The reconciler will overwrite this with a higher ID if any
+                    // post-scan events exist.
+                    if scan_start_event_id > 0 {
+                        let _ = writer.send(WriteMessage::UpdateLastEventId(scan_start_event_id));
+                    }
+
+                    // Replay events that arrived after the scan read their paths
+                    match reconciler.replay(scan_start_event_id, &replay_conn, &writer, &mut |paths| {
+                        reconciler::emit_dir_updated(&app, paths)
+                    }) {
+                        Ok(last_id) => {
+                            log::info!("Reconciler: post-scan replay complete (last_event_id={last_id})");
+                        }
+                        Err(e) => {
+                            log::warn!("Reconciler: replay failed: {e}");
+                        }
+                    }
+
+                    // Backfill dir_stats for any directories created by the replay
+                    // that didn't go through the full aggregation pass.
+                    let _ = writer.send(WriteMessage::BackfillMissingDirStats);
+
+                    // Switch to live mode
+                    reconciler.switch_to_live();
+
+                    DEBUG_STATS.close_phase_with_stats(vec![("buffered_events", buffered_count.to_string())]);
+                    DEBUG_STATS.set_phase(ActivityPhase::Live, "post-scan reconciliation complete");
+
+                    // Step 5: Start live event processing loop
+                    let writer_live = writer.clone();
+                    let app_live = app.clone();
+                    let volume_id_live = volume_id.clone();
+                    let overflow_live = watcher_overflow_flag.clone();
+                    let handle = tauri::async_runtime::spawn(async move {
+                        run_live_event_loop(
+                            event_rx,
+                            reconciler,
+                            writer_live,
+                            app_live,
+                            volume_id_live,
+                            overflow_live,
+                        )
+                        .await;
+                    });
+
+                    // Store the handle so shutdown() can wait for it to drain
+                    {
+                        let mut guard = live_event_task_slot.lock_ignore_poison();
+                        *guard = Some(handle);
+                    }
+                }
+                Ok(Err(e)) => {
+                    log::warn!("Volume scan failed: {e}");
+                }
+                Err(_) => {
+                    log::warn!("Volume scan thread panicked");
+                }
+            }
+        });
+
+        self.scan_handle = Some(scan_handle);
+        Ok(())
+    }
+
+    /// Stop the active full scan and watcher.
+    pub fn stop_scan(&mut self) {
+        DEBUG_STATS.set_phase(ActivityPhase::Idle, "stopped");
+
+        if let Some(ref handle) = self.scan_handle {
+            handle.cancel();
+        }
+        self.scan_handle = None;
+        self.scanning.store(false, Ordering::Relaxed);
+
+        // Stop the FSEvents watcher
+        if let Some(ref mut watcher) = self.drive_watcher {
+            watcher.stop();
+        }
+        self.drive_watcher = None;
+
+        DEBUG_STATS.reset();
+
+        // Abort the live event processing task
+        {
+            let mut guard = self.live_event_task.lock_ignore_poison();
+            if let Some(task) = guard.take() {
+                task.abort();
+            }
+        }
+    }
+
+    /// Get the current index status.
+    pub fn get_status(&self) -> Result<IndexStatusResponse, String> {
+        let index_status = self
+            .store
+            .get_index_status()
+            .map_err(|e| format!("Failed to get index status: {e}"))?;
+
+        let db_file_size = self.store.db_file_size().ok();
+
+        let snap = self.scan_handle.as_ref().map(|h| h.progress.snapshot());
+        let counters = live_scan_counters(snap, self.scan_calibration);
+
+        Ok(IndexStatusResponse {
+            initialized: true,
+            scanning: self.scanning.load(Ordering::Relaxed),
+            entries_scanned: counters.entries_scanned,
+            dirs_found: counters.dirs_found,
+            bytes_scanned: counters.bytes_scanned,
+            index_status: Some(index_status),
+            db_file_size,
+            volume_used_bytes: counters.volume_used_bytes,
+        })
+    }
+
+    /// Get extended debug status including live DB counts and event stats.
+    pub fn get_debug_status(&self) -> Result<IndexDebugStatusResponse, String> {
+        let base = self.get_status()?;
+        let conn = self.store.read_conn();
+
+        let live_entry_count = IndexStore::get_entry_count(conn).ok();
+        let live_dir_count = IndexStore::get_dir_count(conn).ok();
+        let dirs_with_stats = IndexStore::get_dirs_with_stats_count(conn).ok();
+
+        let recent_must_scan_paths = DEBUG_STATS
+            .recent_must_scan_paths
+            .lock()
+            .map(|p| p.clone())
+            .unwrap_or_default();
+
+        let (activity_phase, phase_started_at, phase_duration_ms, phase_history) = Self::read_phase_timeline();
+
+        let db_main_size = self.store.db_main_size().ok();
+        let db_wal_size = self.store.db_wal_size().ok();
+        let (db_page_count, db_freelist_count) = IndexStore::db_page_stats(conn)
+            .map(|(p, f)| (Some(p), Some(f)))
+            .unwrap_or((None, None));
+
+        Ok(IndexDebugStatusResponse {
+            base,
+            watcher_active: DEBUG_STATS.watcher_active.load(Ordering::Relaxed),
+            live_event_count: DEBUG_STATS.live_event_count.load(Ordering::Relaxed),
+            must_scan_count: DEBUG_STATS.must_scan_sub_dirs_count.load(Ordering::Relaxed),
+            must_scan_rescans_completed: DEBUG_STATS.must_scan_rescans_completed.load(Ordering::Relaxed),
+            live_entry_count,
+            live_dir_count,
+            dirs_with_stats,
+            recent_must_scan_paths,
+            activity_phase,
+            phase_started_at,
+            phase_duration_ms,
+            phase_history,
+            verifying: DEBUG_STATS.verifying.load(Ordering::Relaxed),
+            db_main_size,
+            db_wal_size,
+            db_page_count,
+            db_freelist_count,
+        })
+    }
+
+    /// Read the current phase timeline from DebugStats.
+    pub(super) fn read_phase_timeline() -> (ActivityPhase, String, u64, Vec<PhaseRecord>) {
+        let history = DEBUG_STATS.phase_history.lock().map(|h| h.clone()).unwrap_or_default();
+
+        let (activity_phase, phase_started_at) = history
+            .last()
+            .map(|r| (r.phase.clone(), r.started_at.clone()))
+            .unwrap_or((ActivityPhase::Idle, String::new()));
+
+        let phase_duration_ms = DEBUG_STATS
+            .phase_started
+            .lock()
+            .ok()
+            .and_then(|s| s.map(|i| i.elapsed().as_millis() as u64))
+            .unwrap_or(0);
+
+        (activity_phase, phase_started_at, phase_duration_ms, history)
+    }
+
+    /// Return the DB file path for this index.
+    pub fn db_path(&self) -> &Path {
+        self.store.db_path()
+    }
+
+    /// Shut down the indexing system gracefully.
+    ///
+    /// Sequence: stop watcher (closes the channel sender) → wait for the event
+    /// loop to drain its final batch and send `UpdateLastEventId` → shut down
+    /// the writer. This ensures `last_event_id` is up-to-date on next restart.
+    pub fn shutdown(&mut self) {
+        DEBUG_STATS.set_phase(ActivityPhase::Idle, "shutdown");
+
+        // 1. Cancel active scan (but don't abort event loop)
+        if let Some(ref handle) = self.scan_handle {
+            handle.cancel();
+        }
+        self.scan_handle = None;
+        self.scanning.store(false, Ordering::Relaxed);
+
+        // 2. Stop the watcher. Dropping the sender closes the channel, which causes event_rx.recv() to
+        //    return None in the event loop.
+        if let Some(ref mut watcher) = self.drive_watcher {
+            watcher.stop();
+        }
+        self.drive_watcher = None;
+
+        // 3. Wait for the event loop to drain (process final batch + UpdateLastEventId). Use block_in_place
+        //    so we can .await the join handle without blocking the tokio runtime thread pool.
+        let task = self.live_event_task.lock_ignore_poison().take();
+        if let Some(task) = task {
+            tokio::task::block_in_place(|| {
+                tauri::async_runtime::block_on(async {
+                    match tokio::time::timeout(Duration::from_secs(5), task).await {
+                        Ok(Ok(())) => log::debug!("Live event loop drained successfully"),
+                        Ok(Err(e)) => log::debug!("Live event loop task error: {e}"),
+                        Err(_) => log::warn!("Live event loop drain timed out after 5s"),
+                    }
+                });
+            });
+        }
+
+        // 4. Now shut down the writer (all final writes have been queued)
+        self.writer.shutdown();
+
+        log::info!("IndexManager: shut down for volume '{}'", self.volume_id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    //! Unit tests for the pure `get_status` helper.
+    //!
+    //! `IndexManager::get_status` itself needs a full manager (and thus an
+    //! `AppHandle`), which the module's testing bar keeps under integration
+    //! coverage. `live_scan_counters` is the snapshot-and-calibration combining
+    //! it delegates to; pinning that here exercises every field `get_status`
+    //! surfaces — live bytes from the scan snapshot and the tier-2 used-bytes
+    //! denominator from the stashed calibration — without an `AppHandle`.
+    use super::*;
+    use crate::indexing::scanner::ScanProgressSnapshot;
+
+    fn snapshot(entries: u64, dirs: u64, bytes: u64) -> ScanProgressSnapshot {
+        ScanProgressSnapshot {
+            entries_scanned: entries,
+            dirs_found: dirs,
+            bytes_scanned: bytes,
+        }
+    }
+
+    fn calibration(used_bytes: Option<u64>) -> ScanCalibration {
+        ScanCalibration {
+            prior: super::super::store::ScanCalibration::default(),
+            volume_used_bytes: used_bytes,
+        }
+    }
+
+    #[test]
+    fn live_counters_reflect_snapshot_bytes_and_calibration_used_bytes() {
+        // Mid-scan: an active snapshot plus a calibration carrying the tier-2
+        // denominator. get_status must surface both, apples-to-apples with what
+        // the 500 ms progress event emits.
+        let counters = live_scan_counters(
+            Some(snapshot(42_000, 1_200, 905_000_000)),
+            Some(calibration(Some(746_000_000))),
+        );
+        assert_eq!(counters.entries_scanned, 42_000);
+        assert_eq!(counters.dirs_found, 1_200);
+        assert_eq!(counters.bytes_scanned, 905_000_000);
+        assert_eq!(counters.volume_used_bytes, Some(746_000_000));
+    }
+
+    #[test]
+    fn live_counters_are_zero_with_no_active_scan() {
+        // No scan handle and no calibration (the idle / between-scans state):
+        // every live counter reads 0 and the tier-2 denominator is absent.
+        let counters = live_scan_counters(None, None);
+        assert_eq!(counters, LiveScanCounters::default());
+        assert_eq!(counters.bytes_scanned, 0);
+        assert_eq!(counters.volume_used_bytes, None);
+    }
+
+    #[test]
+    fn live_counters_omit_used_bytes_when_space_info_failed() {
+        // First scan where the space-info fetch failed: a live snapshot exists,
+        // but the tier-2 denominator is `None`, so the FE falls back to tier 1 /
+        // counter-only. The live bytes still flow through.
+        let counters = live_scan_counters(Some(snapshot(10, 3, 4_096)), Some(calibration(None)));
+        assert_eq!(counters.bytes_scanned, 4_096);
+        assert_eq!(counters.volume_used_bytes, None);
+    }
+}
